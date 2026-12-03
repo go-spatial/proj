@@ -22,7 +22,7 @@ type Eqc struct {
 }
 
 // NewEqc creates a new Plate Carree system
-func NewEqc(system *core.System, desc *core.OperationDescription) (core.IConvertLPToXY, error) {
+func NewEqc(system *core.System, desc *core.OperationDescription) (core.IAlgorithm, error) {
 	op := &Eqc{}
 	op.System = system
 
@@ -34,19 +34,19 @@ func NewEqc(system *core.System, desc *core.OperationDescription) (core.IConvert
 }
 
 // Forward goes forewards
-func (op *Eqc) Forward(lp *core.CoordLP) (*core.CoordXY, error) {
+func (op *Eqc) Fwd(lp core.CoordLP) (core.CoordXY, error) {
 	return op.spheroidalForward(lp)
 }
 
 // Inverse goes backwards
-func (op *Eqc) Inverse(xy *core.CoordXY) (*core.CoordLP, error) {
+func (op *Eqc) Inv(xy core.CoordXY) (core.CoordLP, error) {
 	return op.spheroidalReverse(xy)
 }
 
 //---------------------------------------------------------------------
 
-func (op *Eqc) spheroidalForward(lp *core.CoordLP) (*core.CoordXY, error) { /* Ellipsoidal, forward */
-	xy := &core.CoordXY{X: 0.0, Y: 0.0}
+func (op *Eqc) spheroidalForward(lp core.CoordLP) (core.CoordXY, error) { /* Ellipsoidal, forward */
+	xy := core.CoordXY{X: 0.0, Y: 0.0}
 
 	P := op.System
 
@@ -55,8 +55,8 @@ func (op *Eqc) spheroidalForward(lp *core.CoordLP) (*core.CoordXY, error) { /* E
 	return xy, nil
 }
 
-func (op *Eqc) spheroidalReverse(xy *core.CoordXY) (*core.CoordLP, error) { /* Ellipsoidal, inverse */
-	lp := &core.CoordLP{Lam: 0.0, Phi: 0.0}
+func (op *Eqc) spheroidalReverse(xy core.CoordXY) (core.CoordLP, error) { /* Ellipsoidal, inverse */
+	lp := core.CoordLP{Lam: 0.0, Phi: 0.0}
 
 	P := op.System
 

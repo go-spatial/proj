@@ -43,7 +43,7 @@ type EtMerc struct {
 }
 
 // NewEtMerc returns a new EtMerc
-func NewEtMerc(system *core.System, desc *core.OperationDescription) (core.IConvertLPToXY, error) {
+func NewEtMerc(system *core.System, desc *core.OperationDescription) (core.IAlgorithm, error) {
 	op := &EtMerc{
 		isUtm: false,
 	}
@@ -57,7 +57,7 @@ func NewEtMerc(system *core.System, desc *core.OperationDescription) (core.IConv
 }
 
 // NewUtm returns a new EtMerc
-func NewUtm(system *core.System, desc *core.OperationDescription) (core.IConvertLPToXY, error) {
+func NewUtm(system *core.System, desc *core.OperationDescription) (core.IAlgorithm, error) {
 	op := &EtMerc{
 		isUtm: true,
 	}
@@ -183,9 +183,9 @@ func clens(a []float64, lenA int, argR float64) float64 {
 //---------------------------------------------------------------------------
 
 // Forward operation -- Ellipsoidal, forward
-func (op *EtMerc) Forward(lp *core.CoordLP) (*core.CoordXY, error) {
+func (op *EtMerc) Fwd(lp core.CoordLP) (core.CoordXY, error) {
 
-	xy := &core.CoordXY{X: 0.0, Y: 0.0}
+	xy := core.CoordXY{X: 0.0, Y: 0.0}
 
 	var Q = op
 	var sinCn, cosCn, cosCe, sinCe, dCn, dCe float64
@@ -216,9 +216,9 @@ func (op *EtMerc) Forward(lp *core.CoordLP) (*core.CoordXY, error) {
 }
 
 // Inverse operation (Ellipsoidal, inverse)
-func (op *EtMerc) Inverse(xy *core.CoordXY) (*core.CoordLP, error) {
+func (op *EtMerc) Inv(xy core.CoordXY) (core.CoordLP, error) {
 
-	lp := &core.CoordLP{Lam: 0.0, Phi: 0.0}
+	lp := core.CoordLP{Lam: 0.0, Phi: 0.0}
 
 	Q := op
 	var sinCn, cosCn, cosCe, sinCe, dCn, dCe float64

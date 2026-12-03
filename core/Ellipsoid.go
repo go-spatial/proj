@@ -99,17 +99,25 @@ func (e *Ellipsoid) initialize(sys *System) error {
 		if err != nil {
 			return err
 		}
+		e.AOrig, e.EsOrig = e.A, 0
 		return e.doCalcParams(e.A, 0)
 	}
 
-	/* If an ellps argument is specified, start by using that */
-	err := e.doEllps(sys.ProjString)
-	if err != nil {
-		return err
+	/* If an ellps argument is specified, start by using that; with no
+	   size given at all, use GRS80 as PROJ does */
+	name, ok := ps.GetAsString("ellps")
+	if !ok && !ps.ContainsKey("a") {
+		name, ok = "GRS80", true
+	}
+	if ok {
+		err := e.doEllps(ps, name)
+		if err != nil {
+			return err
+		}
 	}
 
 	/* We may overwrite the size */
-	err = e.doSize(sys.ProjString)
+	err := e.doSize(sys.ProjString)
 	if err != nil {
 		return err
 	}
@@ -123,8 +131,11 @@ func (e *Ellipsoid) initialize(sys *System) error {
 	/* When we're done with it, we compute all related ellipsoid parameters */
 	err = e.doCalcParams(e.A, e.Es)
 	if err != nil {
-		return nil
+		return err
 	}
+
+	/* The datum uses the ellipsoid as defined, before any spherification */
+	e.AOrig, e.EsOrig = e.A, e.Es
 
 	/* And finally, we may turn it into a sphere */
 	return e.doSpherification(sys.ProjString)
@@ -199,13 +210,7 @@ func (e *Ellipsoid) doCalcParams(a float64, es float64) error {
 	return nil
 }
 
-func (e *Ellipsoid) doEllps(ps *support.ProjString) error {
-
-	/* Sail home if ellps=xxx is not specified */
-	name, ok := ps.GetAsString("ellps")
-	if !ok {
-		return nil
-	}
+func (e *Ellipsoid) doEllps(ps *support.ProjString, name string) error {
 
 	/* Then look up the right size and shape parameters from the builtin list */
 	if name == "" {
