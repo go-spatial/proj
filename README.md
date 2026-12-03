@@ -46,7 +46,89 @@ In no particular order, these are the conditions we're imposing on ourselves:
 
 # The APIs
 
-There are two APIs at present, helpfully known as "the conversion API" and "the core API".
+There are three APIs: "the transformation API" (any CRS to any CRS), "the conversion API" (from `epsg:4326` to a projected code) and "the core API".
+
+## The Transformation API
+
+This API converts coordinates between any two coordinate reference systems
+(CRSs) of the EPSG and ESRI authorities, or any described by a PROJ string or
+WKT1. It is pure Go (no cgo, no PROJ installation, no data files at run time).
+
+```go
+	src, err := proj.Parse("EPSG:4326")  // or proj.FromEPSG(4326)
+	if err != nil {
+		panic(err)
+	}
+	dst, err := proj.Parse("EPSG:2229")  // NAD83 / California zone 5 (ftUS)
+	if err != nil {
+		panic(err)
+	}
+	tr, err := proj.NewTransformer(src, dst)
+	if err != nil {
+		panic(err)
+	}
+
+	xy := []float64{-118.25, 34.05, -117.16, 32.72} // lon, lat, lon, lat, ...
+	if err := tr.Transform(xy); err != nil {
+		// points that failed are NaN; the others are converted
+	}
+	fmt.Printf("%.2f %.2f\n", xy[0], xy[1]) // 6485936.67 1840672.32 (US feet)
+```
+
+The constructors:
+
+```go
+func FromEPSG(code int) (*CRS, error)
+func FromAuthority(auth string, code int) (*CRS, error) // "EPSG" or "ESRI"
+func FromProjString(s string) (*CRS, error)             // "+proj=utm +zone=33 +datum=WGS84"
+func FromWKT(s string) (*CRS, error)                    // WKT1, OGC or Esri flavour
+func Parse(s string) (*CRS, error)                      // any of the above, "EPSG:2229",
+                                                        // "urn:ogc:def:crs:EPSG::2229", "2229"
+func NewTransformer(src, dst *CRS) (*Transformer, error)
+```
+
+And the `Transformer`:
+
+```go
+func (t *Transformer) Transform(xy []float64) error // in place, no allocation
+func (t *Transformer) TransformPoint(x, y float64) (float64, float64, error)
+func (t *Transformer) TransformBounds(b Bounds, densify int) (Bounds, error)
+func (t *Transformer) Inverse() *Transformer
+func (t *Transformer) Accuracy() Accuracy
+func (t *Transformer) Approximate() bool
+```
+
+Things to know:
+
+* **Axis order is the GIS order:** longitude then latitude, easting then
+  northing, whatever the authority says. The exceptions are the systems whose
+  PROJ definition carries `+axis` (south and west oriented ones such as
+  `EPSG:5513`, Krovak), which keep the directions PROJ gives them.
+* **Geographic coordinates are in degrees**, also for the few systems the
+  authority defines in grads.
+* **Datum shifts** go through earth-centred coordinates using each side's
+  `+towgs84` (3 or 7 parameters), as classic PROJ did. Registry entries carry
+  the parameters of the Helmert transformation to WGS 84 that PROJ lists for
+  them. The WGS 84 and NAD83 datum families are treated as coincident.
+  Heights are not carried: points are taken at height 0.
+* **No grid shifts** (NADCON, NTv2, OSTN15 and the like). When PROJ's best
+  transformation would use one, or when a datum is not known in terms of WGS
+  84 at all, `Accuracy()` says so (`Approximate` is true and `Notes` say why).
+  A Helmert fallback is typically good to a few metres; with no datum shift at
+  all the error can be hundreds of metres.
+* `TransformBounds` densifies the edges (21 points per edge by default), as
+  PROJ's `proj_trans_bounds` does, and handles the antimeridian (`MinX >
+  MaxX`) and poles.
+* `CRS` and `Transformer` values are immutable and safe for concurrent use.
+
+The CRS registry (`internal/registry`) is generated from the PROJ database by
+`go generate` in that directory (it needs PROJ's `projinfo` and `sqlite3`
+installed then, not at run time) and records the PROJ, EPSG and ESRI versions
+it came from; `EPSG-TERMS.md` gives the EPSG attribution. `COVERAGE.md` lists
+what is and is not covered, and how closely the results match PROJ.
+
+The tests compare against reference data written by PROJ's `cs2cs` (see
+`internal/cmd/genreference`); they do not need PROJ to run.
 
 ## The Conversion API
 
@@ -71,7 +153,7 @@ If that's what you need to do, then just do this:
 
 Note that the `lonlat` array can contain more than two elements, so that you can project a whole set of points at once.
 
-This API is stable and unlikely to change much. If the projected EPSG code you need is not supported, just let us know.
+This API is stable and unlikely to change much. Any projected EPSG code of the registry can be used (a datum shift from WGS 84 is applied where the target's datum differs; see the Transformation API). The built-in codes and those added with `CustomProjection` keep their own definitions.
 
 
 ## The Core API
@@ -87,7 +169,10 @@ For examples of how to sue the Core API, see the implementation of `proj.Convert
 
 The proj repo contains these packages (directories):
 
-* `proj` (top-level): the Conversion API
+* `proj` (top-level): the Transformation API and the Conversion API
+* `proj/internal/registry`: the embedded EPSG and ESRI CRS table
+* `proj/internal/cmd/genregistry`: builds that table from the PROJ database
+* `proj/internal/cmd/genreference`: writes the `testdata` reference files with PROJ's `cs2cs`
 * `proj/cmd/proj`: the simple `proj` command-line tool
 * `proj/core`: the Core API, representing coordinate systems and conversion operations
 * `proj/gie`: a naive implementation of the PROJ.4 `gie` tool, plus the full set of PROJ.4 test case files
