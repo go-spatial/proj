@@ -345,13 +345,14 @@ func (e *Ellipsoid) doShape(ps *support.ProjString) error {
 	/* flattening, f */
 	case "f":
 		P.F = foundValue
-		if P.F == math.MaxFloat64 {
+		/* f=0 selects a sphere, as in current PROJ */
+		if P.F == math.MaxFloat64 || P.F < 0 {
 			return merror.New(merror.InvalidArg)
 		}
-		if P.F == 0 {
-			return merror.New(merror.InvalidArg)
+		P.Rf = math.MaxFloat64
+		if P.F != 0 {
+			P.Rf = 1 / P.F
 		}
-		P.Rf = 1 / P.F
 		P.Es = 2*P.F - P.F*P.F
 
 	/* eccentricity squared, es */
@@ -367,10 +368,8 @@ func (e *Ellipsoid) doShape(ps *support.ProjString) error {
 	/* eccentricity, e */
 	case "e":
 		P.E = foundValue
-		if P.E == math.MaxFloat64 {
-			return merror.New(merror.InvalidArg)
-		}
-		if P.E == 0 {
+		/* e=0 selects a sphere, as in current PROJ */
+		if P.E == math.MaxFloat64 || P.E < 0 {
 			return merror.New(merror.InvalidArg)
 		}
 		if P.E == 1 {
