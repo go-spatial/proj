@@ -1,0 +1,305 @@
+// Copyright (C) 2026, the go-spatial/proj contributors
+//
+// Portions of this code were derived from the PROJ.4 software
+// In keeping with the terms of the PROJ.4 project, this software
+// is provided under the MIT-style license in `LICENSE.md` and may
+// additionally be subject to the copyrights of the PROJ.4 authors.
+
+// Package registry holds the embedded table of coordinate reference
+// systems of the EPSG and ESRI authorities.
+//
+// The table is generated from the PROJ database by
+// internal/cmd/genregistry (run go generate in this directory with PROJ
+// installed) and holds, for every geographic and projected CRS, a PROJ
+// string whose datum terms are rewritten as an explicit +towgs84 (or
+// +nadgrids=@null), so that it can be used without the PROJ database or
+// any grid file. The version of the database it came from is reported by
+// Metadata. The EPSG data is used under the EPSG terms of use (see
+// EPSG-TERMS.md in the repository root).
+//
+// Datum handling in the table:
+//
+//   - The WGS 84 and NAD83 datum families (all realizations) carry
+//     +towgs84=0,0,0: they are treated as coincident with WGS 84.
+//   - Other datums carry the parameters of the first Helmert (3 or 7
+//     parameter) transformation to WGS 84 that PROJ lists for the CRS,
+//     with the rotations in the position vector convention used by
+//     +towgs84.
+//   - A CRS for which PROJ's best transformation needs a grid, or cannot
+//     be written as +towgs84 at all, is marked in Flags.
+package registry
+
+import (
+	"bufio"
+	"bytes"
+	"compress/gzip"
+	_ "embed" // for the registry table
+	"fmt"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+)
+
+//go:generate go run ../cmd/genregistry -o registry.tsv.gz
+
+//go:embed registry.tsv.gz
+var data []byte
+
+// Kind tells what sort of CRS an entry is.
+type Kind int
+
+// The kinds of CRS in the registry.
+const (
+	Geographic   Kind = iota // geographic 2D
+	Geographic3D             // geographic 3D (used here as 2D)
+	Projected
+)
+
+// Flags record what the registry's datum terms leave out.
+type Flags uint8
+
+// The flags of an entry.
+const (
+	// GridNeeded: PROJ's best transformation to WGS 84 uses a grid. The
+	// PROJ string carries the best Helmert fallback, if there is one.
+	GridNeeded Flags = 1 << iota
+	// NotHelmert: the best transformation to WGS 84 cannot be written as
+	// +towgs84 (for example a concatenated or time-dependent one).
+	NotHelmert
+	// BallparkOnly: PROJ knows no transformation to WGS 84 for this CRS.
+	BallparkOnly
+)
+
+// Entry is one CRS of the registry.
+type Entry struct {
+	Auth       string // "EPSG" or "ESRI"
+	Code       string
+	Kind       Kind
+	Deprecated bool
+	// UnitDeg is the size of the angular unit of a geographic CRS in
+	// degrees (0.9 for grads); 1 for projected CRSs.
+	UnitDeg float64
+	// Area of use in degrees (West may be greater than East when the area
+	// crosses the antimeridian); HasArea is false when there is none.
+	West, South, East, North float64
+	HasArea                  bool
+	Flags                    Flags
+	// Transform names the operation the +towgs84 terms came from.
+	Transform  string
+	Name       string
+	Alias      string // Esri name of an EPSG CRS, when there is one
+	Datum      string // datum name
+	DatumAlias string // Esri name of the datum, when there is one
+	// Proj is the PROJ string; it is empty when PROJ itself cannot
+	// express the CRS as one, and Err then says why.
+	Proj string
+	Err  string
+}
+
+// ID returns "AUTH:CODE".
+func (e *Entry) ID() string { return e.Auth + ":" + e.Code }
+
+type table struct {
+	meta    map[string]string
+	entries []*Entry
+	byID    map[string]*Entry
+	byName  map[string][]*Entry
+	byDatum map[string][]*Entry
+	err     error
+}
+
+var (
+	once sync.Once
+	tbl  table
+)
+
+func load() *table {
+	once.Do(func() { tbl.err = tbl.parse(data) })
+	return &tbl
+}
+
+// Err reports a failure to read the embedded table (which would be a
+// build problem).
+func Err() error { return load().err }
+
+// Lookup returns the entry for an authority ("EPSG", "ESRI", any case)
+// and code.
+func Lookup(auth string, code string) (*Entry, bool) {
+	e, ok := load().byID[strings.ToUpper(auth)+":"+code]
+	return e, ok
+}
+
+// LookupInt is Lookup with a numeric code.
+func LookupInt(auth string, code int) (*Entry, bool) {
+	return Lookup(auth, strconv.Itoa(code))
+}
+
+// ByName returns the entries whose name or Esri alias matches name,
+// ignoring case and punctuation. Non-deprecated EPSG entries come
+// first.
+func ByName(name string) []*Entry {
+	return load().byName[NormalizeName(name)]
+}
+
+// ByDatum returns the geographic entries whose datum name or Esri datum
+// alias matches name, ignoring case and punctuation, in the same order
+// as ByName.
+func ByDatum(name string) []*Entry {
+	return load().byDatum[NormalizeName(name)]
+}
+
+// All returns every entry, ordered by authority and code. The slice is
+// shared and must not be modified.
+func All() []*Entry { return load().entries }
+
+// Metadata returns the versions recorded by the generator, such as
+// "EPSG.VERSION", "EPSG.DATE", "ESRI.VERSION" and "PROJ.VERSION".
+func Metadata() map[string]string {
+	m := map[string]string{}
+	for k, v := range load().meta {
+		m[k] = v
+	}
+	return m
+}
+
+// NormalizeName folds a CRS or datum name for matching: lower case, with
+// every run of characters other than letters and digits turned into one
+// underscore, and a leading "gcs_" or "d_" (Esri prefixes) removed.
+func NormalizeName(s string) string {
+	var b strings.Builder
+	sep := false
+	for _, r := range strings.ToLower(s) {
+		if (r >= 'a' && r <= 'z') || (r >= '0' && r <= '9') || r > 127 {
+			if sep && b.Len() > 0 {
+				b.WriteByte('_')
+			}
+			sep = false
+			b.WriteRune(r)
+		} else {
+			sep = true
+		}
+	}
+	n := b.String()
+	for _, p := range []string{"gcs_", "d_"} {
+		n = strings.TrimPrefix(n, p)
+	}
+	return n
+}
+
+func (t *table) parse(gz []byte) error {
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		return fmt.Errorf("registry: %v", err)
+	}
+	t.meta = map[string]string{}
+	t.byID = map[string]*Entry{}
+	t.byName = map[string][]*Entry{}
+	t.byDatum = map[string][]*Entry{}
+
+	sc := bufio.NewScanner(zr)
+	sc.Buffer(make([]byte, 64*1024), 1024*1024)
+	line := 0
+	for sc.Scan() {
+		line++
+		s := sc.Text()
+		if strings.HasPrefix(s, "#") {
+			if kv := strings.SplitN(strings.TrimSpace(s[1:]), "=", 2); len(kv) == 2 && !strings.Contains(kv[0], " ") {
+				t.meta[kv[0]] = kv[1]
+			}
+			continue
+		}
+		f := strings.Split(s, "\t")
+		if len(f) != 16 {
+			return fmt.Errorf("registry: line %d: %d fields", line, len(f))
+		}
+		e := &Entry{Auth: f[0], Code: f[1], Deprecated: f[3] == "1",
+			Transform: f[10], Name: f[11], Alias: f[12], Datum: f[13], DatumAlias: f[14]}
+		switch f[2] {
+		case "G":
+			e.Kind = Geographic
+		case "G3":
+			e.Kind = Geographic3D
+		case "P":
+			e.Kind = Projected
+		default:
+			return fmt.Errorf("registry: line %d: kind %q", line, f[2])
+		}
+		if e.UnitDeg, err = strconv.ParseFloat(f[4], 64); err != nil {
+			return fmt.Errorf("registry: line %d: %v", line, err)
+		}
+		if f[5] != "" {
+			var v [4]float64
+			for i := range v {
+				if v[i], err = strconv.ParseFloat(f[5+i], 64); err != nil {
+					return fmt.Errorf("registry: line %d: %v", line, err)
+				}
+			}
+			e.West, e.South, e.East, e.North, e.HasArea = v[0], v[1], v[2], v[3], true
+		}
+		for _, c := range f[9] {
+			switch c {
+			case 'g':
+				e.Flags |= GridNeeded
+			case 'x':
+				e.Flags |= NotHelmert
+			case 'b':
+				e.Flags |= BallparkOnly
+			}
+		}
+		if strings.HasPrefix(f[15], "!") {
+			e.Err = f[15][1:]
+		} else {
+			e.Proj = f[15]
+		}
+		t.entries = append(t.entries, e)
+		t.byID[e.ID()] = e
+		addName(t.byName, e.Name, e)
+		addName(t.byName, e.Alias, e)
+		if e.Kind != Projected {
+			addName(t.byDatum, e.Datum, e)
+			addName(t.byDatum, e.DatumAlias, e)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return fmt.Errorf("registry: %v", err)
+	}
+	for _, m := range []map[string][]*Entry{t.byName, t.byDatum} {
+		for _, list := range m {
+			sort.SliceStable(list, func(i, j int) bool { return rank(list[i]) < rank(list[j]) })
+		}
+	}
+	return nil
+}
+
+func addName(m map[string][]*Entry, name string, e *Entry) {
+	if name == "" {
+		return
+	}
+	k := NormalizeName(name)
+	for _, x := range m[k] {
+		if x == e {
+			return
+		}
+	}
+	m[k] = append(m[k], e)
+}
+
+// rank orders matches: usable before unusable, current before
+// deprecated, EPSG before ESRI, 2D before 3D, then by number.
+func rank(e *Entry) int {
+	r := 0
+	if e.Proj == "" {
+		r += 8
+	}
+	if e.Deprecated {
+		r += 4
+	}
+	if e.Auth != "EPSG" {
+		r += 2
+	}
+	if e.Kind == Geographic3D {
+		r++
+	}
+	return r
+}
