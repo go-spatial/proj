@@ -5,28 +5,40 @@
 // is provided under the MIT-style license in `LICENSE.md` and may
 // additionally be subject to the copyrights of the PROJ.4 authors.
 
-// Package registry holds the embedded table of coordinate reference
-// systems of the EPSG and ESRI authorities.
+// Package registry holds the embedded tables of coordinate reference
+// systems of the EPSG and ESRI authorities and of the coordinate
+// operations between their datums.
 //
-// The table is generated from the PROJ database by
+// The tables are generated from the PROJ database by
 // internal/cmd/genregistry (run go generate in this directory with PROJ
-// installed) and holds, for every geographic and projected CRS, a PROJ
-// string whose datum terms are rewritten as an explicit +towgs84 (or
-// +nadgrids=@null), so that it can be used without the PROJ database or
-// any grid file. The version of the database it came from is reported by
-// Metadata. The EPSG data is used under the EPSG terms of use (see
-// EPSG-TERMS.md in the repository root).
+// installed, and no grid files visible to it; see that command) so that
+// they can be used without the PROJ database or any grid file. The
+// version of the database they came from is reported by Metadata. The
+// EPSG data is used under the EPSG terms of use (see EPSG-TERMS.md in
+// the repository root).
 //
-// Datum handling in the table:
+// For every geographic and projected CRS the CRS table holds a PROJ
+// string, its datum (DatumKey) and a reference to the list of
+// operations PROJ chooses from to transform it to WGS 84 when no grid is
+// available (Entry.ToWGS84): every candidate transformation in PROJ's
+// order, each with its area of use, accuracy, name and code. A candidate
+// is a sequence of Helmert steps (3 or 7 parameters, or
+// Molodensky-Badekas), possibly empty (a null transformation), or a
+// ballpark offset. Grid-based operations are left out, as PROJ leaves
+// them out when their grids are missing; Flags records that one exists.
+// Operations PROJ could use without grids that are not Helmert steps
+// (geographic offsets, time-dependent Helmert transformations) are left
+// out too and flagged. Lists are shared: a projected CRS refers to the
+// same operations as its base geographic CRS, filtered and ordered by
+// PROJ for the projected CRS's area of use.
 //
-//   - The WGS 84 and NAD83 datum families (all realizations) carry
-//     +towgs84=0,0,0: they are treated as coincident with WGS 84.
-//   - Other datums carry the parameters of the first Helmert (3 or 7
-//     parameter) transformation to WGS 84 that PROJ lists for the CRS,
-//     with the rotations in the position vector convention used by
-//     +towgs84.
-//   - A CRS for which PROJ's best transformation needs a grid, or cannot
-//     be written as +towgs84 at all, is marked in Flags.
+// DatumPair gives the same for pairs of datums the database links by a
+// direct operation (ED50 and ETRS89, NAD83 and NAD83(2011), ...), where
+// PROJ uses those operations instead of going through WGS 84.
+//
+// The PROJ string of an entry carries, as +towgs84, the first candidate
+// when it is a single Helmert step, as PROJ itself writes it; the
+// candidates, not those terms, are what the transformation uses.
 package registry
 
 import (
@@ -41,7 +53,7 @@ import (
 	"sync"
 )
 
-//go:generate go run ../cmd/genregistry -o registry.tsv.gz
+//go:generate go run ../cmd/genregistry -o .
 
 //go:embed registry.tsv.gz
 var data []byte
@@ -61,11 +73,13 @@ type Flags uint8
 
 // The flags of an entry.
 const (
-	// GridNeeded: PROJ's best transformation to WGS 84 uses a grid. The
-	// PROJ string carries the best Helmert fallback, if there is one.
+	// GridNeeded: PROJ knows a grid-based transformation to WGS 84 for
+	// this CRS, which it uses when the grid is installed; it is not in
+	// the candidate list.
 	GridNeeded Flags = 1 << iota
-	// NotHelmert: the best transformation to WGS 84 cannot be written as
-	// +towgs84 (for example a concatenated or time-dependent one).
+	// NotHelmert: PROJ lists a grid-free transformation to WGS 84 that is
+	// not made of Helmert steps (a geographic offset or a time-dependent
+	// Helmert transformation); it is left out of the candidate list.
 	NotHelmert
 	// BallparkOnly: PROJ knows no transformation to WGS 84 for this CRS.
 	BallparkOnly
@@ -85,7 +99,7 @@ type Entry struct {
 	West, South, East, North float64
 	HasArea                  bool
 	Flags                    Flags
-	// Transform names the operation the +towgs84 terms came from.
+	// Transform names the first candidate operation to WGS 84.
 	Transform  string
 	Name       string
 	Alias      string // Esri name of an EPSG CRS, when there is one
@@ -95,6 +109,10 @@ type Entry struct {
 	// express the CRS as one, and Err then says why.
 	Proj string
 	Err  string
+	// DatumKey is the datum's "AUTH:CODE" ("EPSG:6269"), when known.
+	DatumKey string
+
+	opList int // index of the list to WGS 84; -1 none, -2 WGS 84 itself
 }
 
 // ID returns "AUTH:CODE".
@@ -106,6 +124,7 @@ type table struct {
 	byID    map[string]*Entry
 	byName  map[string][]*Entry
 	byDatum map[string][]*Entry
+	ot      opTable
 	err     error
 }
 
@@ -115,7 +134,11 @@ var (
 )
 
 func load() *table {
-	once.Do(func() { tbl.err = tbl.parse(data) })
+	once.Do(func() {
+		if tbl.err = tbl.parseOps(opsData); tbl.err == nil {
+			tbl.err = tbl.parse(data)
+		}
+	})
 	return &tbl
 }
 
@@ -210,7 +233,7 @@ func (t *table) parse(gz []byte) error {
 			continue
 		}
 		f := strings.Split(s, "\t")
-		if len(f) != 16 {
+		if len(f) != 18 {
 			return fmt.Errorf("registry: line %d: %d fields", line, len(f))
 		}
 		e := &Entry{Auth: f[0], Code: f[1], Deprecated: f[3] == "1",
@@ -237,20 +260,24 @@ func (t *table) parse(gz []byte) error {
 			}
 			e.West, e.South, e.East, e.North, e.HasArea = v[0], v[1], v[2], v[3], true
 		}
-		for _, c := range f[9] {
-			switch c {
-			case 'g':
-				e.Flags |= GridNeeded
-			case 'x':
-				e.Flags |= NotHelmert
-			case 'b':
-				e.Flags |= BallparkOnly
+		e.Flags = parseFlags(f[9])
+		e.DatumKey = f[15]
+		switch f[16] {
+		case "":
+			e.opList = -1
+		case "=":
+			e.opList = -2
+		default:
+			i, err := strconv.Atoi(f[16])
+			if err != nil || i < 0 || i >= len(t.ot.lists) {
+				return fmt.Errorf("registry: line %d: operation list %q", line, f[16])
 			}
+			e.opList = i
 		}
-		if strings.HasPrefix(f[15], "!") {
-			e.Err = f[15][1:]
+		if strings.HasPrefix(f[17], "!") {
+			e.Err = f[17][1:]
 		} else {
-			e.Proj = f[15]
+			e.Proj = f[17]
 		}
 		t.entries = append(t.entries, e)
 		t.byID[e.ID()] = e
@@ -270,6 +297,21 @@ func (t *table) parse(gz []byte) error {
 		}
 	}
 	return nil
+}
+
+func parseFlags(s string) Flags {
+	var f Flags
+	for _, c := range s {
+		switch c {
+		case 'g':
+			f |= GridNeeded
+		case 'x':
+			f |= NotHelmert
+		case 'b':
+			f |= BallparkOnly
+		}
+	}
+	return f
 }
 
 func addName(m map[string][]*Entry, name string, e *Entry) {

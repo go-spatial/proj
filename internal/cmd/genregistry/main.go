@@ -11,8 +11,19 @@
 // It reads the PROJ database (proj.db) through the sqlite3 command line
 // tool and asks projinfo for the PROJ string of every geographic and
 // projected CRS of the EPSG and ESRI authorities, and for the coordinate
-// operations from each CRS to WGS 84 (EPSG:4326). The result is a gzip
-// compressed, tab separated file read by the internal/registry package.
+// operations PROJ would choose from when transforming without grids:
+// from each CRS to WGS 84 (EPSG:4326), and between the geographic CRSs of
+// every pair of datums the database links directly. It writes two gzip
+// compressed, tab separated files read by the internal/registry package:
+// registry.tsv.gz (the CRSs) and operations.tsv.gz (the operations).
+//
+// The operation lists must be the ones PROJ uses when no grid file is
+// available, so PROJ must not see any grid: point PROJ_DATA at a
+// directory that holds only proj.db (and proj.ini), and HOME at an empty
+// directory so that the user's PROJ directory is not searched either.
+// The command refuses to run when it finds grid files in PROJ's search
+// path, unless -allow-grids is given. The network is always switched off
+// (PROJ_NETWORK=OFF).
 //
 // No sqlite library is linked: the tools sqlite3 and projinfo must be on
 // the PATH (or given with -sqlite3 and -projinfo) when this runs, but not
@@ -20,7 +31,8 @@
 //
 // Usage:
 //
-//	go run ./internal/cmd/genregistry -o internal/registry/registry.tsv.gz
+//	PROJ_DATA=/path/to/dir-with-only-proj.db HOME=/path/to/empty \
+//	  go run ./internal/cmd/genregistry -o internal/registry
 package main
 
 import (
@@ -33,6 +45,7 @@ import (
 	"math"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"runtime"
 	"sort"
@@ -43,16 +56,22 @@ import (
 
 func main() {
 	var (
-		out      = flag.String("o", "registry.tsv.gz", "output file")
-		db       = flag.String("db", "", "path to proj.db (default: from projinfo --searchpaths)")
-		sqlite   = flag.String("sqlite3", "sqlite3", "sqlite3 command")
-		projinfo = flag.String("projinfo", "projinfo", "projinfo command")
-		workers  = flag.Int("j", runtime.NumCPU(), "parallel projinfo calls")
-		limit    = flag.Int("limit", 0, "only process this many CRSs (debugging)")
+		out        = flag.String("o", ".", "output directory")
+		db         = flag.String("db", "", "path to proj.db (default: from projinfo --searchpaths)")
+		sqlite     = flag.String("sqlite3", "sqlite3", "sqlite3 command")
+		projinfo   = flag.String("projinfo", "projinfo", "projinfo command")
+		workers    = flag.Int("j", runtime.NumCPU(), "parallel projinfo calls")
+		limit      = flag.Int("limit", 0, "only process this many CRSs (debugging)")
+		allowGrids = flag.Bool("allow-grids", false, "run even if PROJ can see grid files")
 	)
 	flag.Parse()
 
 	g := &generator{sqlite: *sqlite, projinfo: *projinfo}
+	if !*allowGrids {
+		if err := g.checkNoGrids(); err != nil {
+			log.Fatal(err)
+		}
+	}
 	if *db == "" {
 		p, err := g.findDB()
 		if err != nil {
@@ -77,7 +96,29 @@ func main() {
 
 	g.resolveAll(crss, *workers)
 
-	if err := write(*out, meta, crss); err != nil {
+	tbl := newOpTable()
+	for _, c := range crss {
+		if c.ops != nil {
+			c.list = strconv.Itoa(tbl.addList(c.ops, c.listFlags))
+		}
+	}
+	pairs, err := g.datumPairs(crss)
+	if err != nil {
+		log.Fatal(err)
+	}
+	g.resolvePairs(pairs, *workers)
+	for _, p := range pairs {
+		if p.ops == nil {
+			continue
+		}
+		tbl.pairs = append(tbl.pairs, strings.Join([]string{"D", p.a, p.b,
+			strconv.Itoa(tbl.addList(p.ops, p.flags))}, "\t"))
+	}
+
+	if err := write(filepath.Join(*out, "registry.tsv.gz"), meta, crss); err != nil {
+		log.Fatal(err)
+	}
+	if err := writeOps(filepath.Join(*out, "operations.tsv.gz"), meta, tbl); err != nil {
 		log.Fatal(err)
 	}
 	n := 0
@@ -86,7 +127,8 @@ func main() {
 			n++
 		}
 	}
-	log.Printf("wrote %s: %d entries, %d with a PROJ string", *out, len(crss), n)
+	log.Printf("wrote %d CRSs (%d with a PROJ string), %d operations, %d lists, %d datum pairs",
+		len(crss), n, len(tbl.ops), len(tbl.lists), len(tbl.pairs))
 }
 
 type generator struct {
@@ -99,7 +141,8 @@ type crs struct {
 	kind       string // "G" geographic 2D, "G3" geographic 3D, "P" projected
 	deprecated bool
 	name       string
-	datum      string // datum name, used to recognise the WGS 84 and NAD83 families
+	datum      string // datum name
+	datumKey   string // datum "AUTH:CODE", when known
 	alias      string // Esri name of an EPSG CRS
 	datumAlias string // Esri name of the datum
 	unitDeg    float64
@@ -112,7 +155,11 @@ type crs struct {
 	proj      string // PROJ string, with datum terms rewritten (see resolve)
 	err       string // projinfo error, when there is no PROJ string
 	flags     string // see the registry package documentation
-	transform string // operation the +towgs84 terms came from
+	transform string // first operation to WGS 84
+
+	ops       []*op  // grid-free operations to WGS 84, nil when unknown
+	listFlags string // flags of that list
+	list      string // its index in the operations table, "=" for WGS 84 itself
 }
 
 func (g *generator) findDB() (string, error) {
@@ -171,7 +218,8 @@ select 'G' || case g.type when 'geographic 3D' then '3' else '' end,
                  order by x.alt_name limit 1), ''),
        coalesce((select x.alt_name from alias_name x where x.table_name = 'geodetic_datum'
                    and x.auth_name = d.auth_name and x.code = d.code and x.source = 'ESRI'
-                 order by x.alt_name limit 1), '')
+                 order by x.alt_name limit 1), ''),
+       coalesce(d.auth_name || ':' || d.code, '')
   from geodetic_crs g
   left join geodetic_datum d on d.auth_name = g.datum_auth_name and d.code = g.datum_code
  where g.auth_name in ('EPSG', 'ESRI') and g.type in ('geographic 2D', 'geographic 3D')
@@ -184,7 +232,8 @@ select 'P', p.auth_name, p.code, p.deprecated, p.name,
                  order by x.alt_name limit 1), ''),
        coalesce((select x.alt_name from alias_name x where x.table_name = 'geodetic_datum'
                    and x.auth_name = d.auth_name and x.code = d.code and x.source = 'ESRI'
-                 order by x.alt_name limit 1), '')
+                 order by x.alt_name limit 1), ''),
+       coalesce(d.auth_name || ':' || d.code, '')
   from projected_crs p
   left join geodetic_crs g on g.auth_name = p.geodetic_crs_auth_name and g.code = p.geodetic_crs_code
   left join geodetic_datum d on d.auth_name = g.datum_auth_name and d.code = g.datum_code
@@ -206,11 +255,11 @@ func (g *generator) listCRS() ([]*crs, error) {
 	byKey := map[string]*crs{}
 	var list []*crs
 	for _, r := range rows {
-		if len(r) < 9 {
+		if len(r) < 10 {
 			return nil, fmt.Errorf("bad row %q", r)
 		}
 		c := &crs{kind: r[0], auth: r[1], code: r[2], deprecated: r[3] == "1", name: r[4], datum: r[5], unitDeg: 1,
-			alias: r[7], datumAlias: r[8]}
+			alias: r[7], datumAlias: r[8], datumKey: r[9]}
 		if c.kind != "P" {
 			if f, err := strconv.ParseFloat(r[6], 64); err == nil && f > 0 {
 				c.unitDeg = math.Round(f/(math.Pi/180)*1e12) / 1e12
@@ -230,6 +279,25 @@ func (g *generator) listCRS() ([]*crs, error) {
 		}
 		byKey[key] = c
 		list = append(list, c)
+	}
+
+	// ESRI CRSs defined by WKT name their datum only: find its code.
+	datums, err := g.query(`select name, auth_name || ':' || code from geodetic_datum where deprecated = 0
+		union all select x.alt_name, x.auth_name || ':' || x.code from alias_name x
+		 where x.table_name = 'geodetic_datum'`)
+	if err != nil {
+		return nil, err
+	}
+	datumKeys := map[string]string{}
+	for _, r := range datums {
+		if _, ok := datumKeys[r[0]]; !ok && len(r) == 2 {
+			datumKeys[r[0]] = r[1]
+		}
+	}
+	for _, c := range list {
+		if c.datumKey == "" && c.datum != "" {
+			c.datumKey = datumKeys[c.datum]
+		}
 	}
 
 	areas, err := g.query(areaSQL)
@@ -298,7 +366,9 @@ func (g *generator) resolveAll(list []*crs, workers int) {
 
 func (g *generator) resolve(c *crs) {
 	id := c.auth + ":" + c.code
-	out, err := exec.Command(g.projinfo, "-q", "-o", "PROJ", "--single-line", id).CombinedOutput()
+	cmd := exec.Command(g.projinfo, "-q", "-o", "PROJ", "--single-line", id)
+	cmd.Env = projinfoEnv()
+	out, err := cmd.CombinedOutput()
 	s := strings.TrimSpace(string(out))
 	if err != nil || !strings.HasPrefix(s, "+proj=") {
 		c.err = strings.ReplaceAll(firstLine(s), "\t", " ")
@@ -308,30 +378,77 @@ func (g *generator) resolve(c *crs) {
 		return
 	}
 	base, gridNull := stripDatum(s)
-
-	var towgs84 string
-	switch {
-	case gridNull:
+	towgs84 := g.resolveOps(c, id)
+	if gridNull {
 		// +nadgrids=@null: geographic coordinates are taken as WGS 84 as
 		// they are (Web Mercator and its relatives).
-		c.transform = "null grid"
-	case isWGS84Family(c.datum) || isNAD83Family(c.datum):
-		// The WGS 84 and NAD83 families are treated as coincident with
-		// WGS 84, as PROJ does when no grids are used.
-		towgs84 = "0,0,0"
-		c.transform = "coincident"
-	default:
-		ops, err := g.operations(id)
-		if err != nil {
-			c.flags += "b"
-			break
-		}
-		towgs84, c.transform, c.flags = choose(ops)
+		towgs84 = ""
 	}
 	if towgs84 != "" {
 		base = insertBefore(base, "+towgs84="+towgs84)
 	}
 	c.proj = base
+}
+
+// resolveOps finds the grid-free operations from the CRS to WGS 84 and
+// returns the +towgs84 terms of the first one, when it is a single
+// Helmert step (as PROJ writes in the CRS's PROJ string).
+func (g *generator) resolveOps(c *crs, id string) string {
+	if c.datumKey == "EPSG:6326" || (c.datumKey == "" && isWGS84Family(c.datum)) {
+		c.list = "="
+		c.transform = "WGS 84"
+		return "0,0,0"
+	}
+	ops, err := g.operations(id, "EPSG:4326", "discard_missing")
+	if err != nil || len(ops) == 0 {
+		c.flags += "b"
+		return ""
+	}
+	if len(ops) == 1 && ops[0].name == "" {
+		// conversions only: the CRS is on WGS 84
+		c.list = "="
+		c.transform = "WGS 84"
+		return "0,0,0"
+	}
+	keep, flags := candidates(ops)
+	if all, err := g.operations(id, "EPSG:4326", "none"); err == nil && hasGridOp(all) {
+		flags += "g"
+	}
+	c.ops = keep
+	if c.ops == nil {
+		c.ops = []*op{}
+	}
+	c.listFlags = flags
+	c.flags = flags
+	onlyBallpark := true
+	for _, o := range keep {
+		if !o.ballpark {
+			onlyBallpark = false
+		}
+	}
+	if onlyBallpark {
+		c.flags += "b"
+	}
+	if len(keep) == 0 {
+		return ""
+	}
+	first := keep[0]
+	c.transform = first.code
+	if c.transform == "" {
+		c.transform = first.name
+	}
+	switch {
+	case first.ballpark:
+		return ""
+	case len(first.steps) == 0:
+		return "0,0,0"
+	case len(first.steps) == 1 && !strings.HasPrefix(first.steps[0], "i") &&
+		strings.Count(first.steps[0], ",") != 9:
+		// a single Helmert (not Molodensky-Badekas, which +towgs84
+		// cannot express)
+		return first.steps[0]
+	}
+	return ""
 }
 
 func firstLine(s string) string {
@@ -395,194 +512,9 @@ func insertBefore(s, term string) string {
 	return s + " " + term
 }
 
-var nad83Re = regexp.MustCompile(`(?i)North[ _]American[ _](Datum[ _])?1983|NAD[ _]?1983|NAD83`)
 var wgs84Re = regexp.MustCompile(`(?i)^(D_)?(World Geodetic System 1984|WGS[ _]?1984|WGS 84)`)
 
-func isNAD83Family(datum string) bool { return nad83Re.MatchString(datum) }
 func isWGS84Family(datum string) bool { return wgs84Re.MatchString(datum) }
-
-// operation is one candidate from projinfo, in PROJ's order of preference.
-type operation struct {
-	id, name string
-	pipeline string
-}
-
-func (g *generator) operations(id string) ([]operation, error) {
-	out, err := exec.Command(g.projinfo, "-s", id, "-t", "EPSG:4326", "-o", "PROJ",
-		"--spatial-test", "intersects", "--grid-check", "none", "--single-line").Output()
-	if err != nil {
-		return nil, err
-	}
-	var ops []operation
-	sc := bufio.NewScanner(bytes.NewReader(out))
-	sc.Buffer(make([]byte, 1<<20), 1<<24)
-	var cur *operation
-	state := 0
-	for sc.Scan() {
-		line := strings.TrimSpace(sc.Text())
-		switch {
-		case strings.HasPrefix(line, "Operation No."):
-			ops = append(ops, operation{})
-			cur = &ops[len(ops)-1]
-			state = 1
-		case cur == nil || line == "" || strings.HasPrefix(line, "---"):
-		case state == 1:
-			parts := strings.SplitN(line, ", ", 3)
-			cur.id = parts[0]
-			if len(parts) > 1 {
-				cur.name = parts[1]
-			}
-			state = 2
-		case line == "PROJ string:":
-			state = 3
-		case state == 3:
-			cur.pipeline = line
-			state = 4
-		}
-	}
-	return ops, sc.Err()
-}
-
-// opKind classifies a candidate operation.
-type opKind int
-
-const (
-	kindOther    opKind = iota // not representable as +towgs84
-	kindBallpark               // no known transformation
-	kindGrid                   // needs a grid
-	kindHelmert                // a single 3 or 7 parameter Helmert
-	kindNull                   // no shift at all
-)
-
-func classify(op operation) (opKind, string) {
-	if strings.Contains(op.name, "Ballpark") {
-		return kindBallpark, ""
-	}
-	if strings.Contains(op.pipeline, "+grids=") || strings.Contains(op.pipeline, "gridshift") ||
-		strings.Contains(op.pipeline, "+proj=deformation") {
-		return kindGrid, ""
-	}
-	steps := strings.Split(op.pipeline, " +step ")
-	var towgs84 string
-	helmerts := 0
-	seenCart := false
-	for _, st := range steps {
-		words := strings.Fields(st)
-		var name string
-		params := map[string]string{}
-		inv := false
-		for _, w := range words {
-			w = strings.TrimPrefix(w, "+")
-			k, v, _ := strings.Cut(w, "=")
-			if k == "proj" {
-				name = v
-			} else if k == "inv" {
-				inv = true
-			} else {
-				params[k] = v
-			}
-		}
-		switch name {
-		case "cart":
-			seenCart = true
-			continue
-		case "pipeline", "axisswap", "unitconvert", "push", "pop", "noop", "longlat", "latlong":
-			continue
-		case "helmert":
-			helmerts++
-			t, ok := helmertToWGS84(params, inv)
-			if !ok {
-				return kindOther, ""
-			}
-			towgs84 = t
-		default:
-			// The inverse projection that opens a pipeline from a
-			// projected CRS, or the forward one that closes it.
-			if inv && !seenCart {
-				continue
-			}
-			return kindOther, ""
-		}
-	}
-	switch helmerts {
-	case 0:
-		return kindNull, "0,0,0"
-	case 1:
-		return kindHelmert, towgs84
-	}
-	return kindOther, ""
-}
-
-// helmertToWGS84 converts the parameters of a PROJ helmert step into
-// +towgs84 terms (position vector convention).
-func helmertToWGS84(p map[string]string, inv bool) (string, bool) {
-	if inv {
-		return "", false
-	}
-	for k := range p {
-		switch k {
-		case "x", "y", "z", "rx", "ry", "rz", "s", "convention":
-		default:
-			return "", false
-		}
-	}
-	get := func(k string) float64 {
-		f, _ := strconv.ParseFloat(p[k], 64)
-		return f
-	}
-	f := func(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
-	x, y, z := get("x"), get("y"), get("z")
-	_, rot := p["rx"]
-	_, scale := p["s"]
-	if !rot && !scale {
-		return f(x) + "," + f(y) + "," + f(z), true
-	}
-	rx, ry, rz, s := get("rx"), get("ry"), get("rz"), get("s")
-	switch p["convention"] {
-	case "position_vector":
-	case "coordinate_frame":
-		rx, ry, rz = -rx, -ry, -rz
-	default:
-		return "", false
-	}
-	return strings.Join([]string{f(x), f(y), f(z), f(rx), f(ry), f(rz), f(s)}, ","), true
-}
-
-// choose picks the +towgs84 terms and flags from the candidate operations.
-func choose(ops []operation) (towgs84, transform, flags string) {
-	if len(ops) == 0 {
-		return "", "", "b"
-	}
-	kind0, t0 := classify(ops[0])
-	switch kind0 {
-	case kindHelmert, kindNull:
-		return t0, opName(ops[0]), ""
-	case kindBallpark:
-		return "", "", "b"
-	case kindGrid:
-		flags = "g"
-	default:
-		flags = "x"
-	}
-	for _, op := range ops[1:] {
-		k, t := classify(op)
-		if k == kindHelmert || k == kindNull {
-			return t, opName(op), flags
-		}
-	}
-	return "", opName(ops[0]), flags
-}
-
-func opName(op operation) string {
-	if op.id != "" && op.id != "unknown id" && !strings.HasPrefix(op.id, "DERIVED_FROM") {
-		return op.id
-	}
-	n := op.name
-	if i := strings.LastIndex(n, " + "); i >= 0 {
-		n = n[i+3:]
-	}
-	return n
-}
 
 func write(path string, meta []string, list []*crs) error {
 	var buf bytes.Buffer
@@ -596,7 +528,7 @@ func write(path string, meta []string, list []*crs) error {
 	for _, m := range meta {
 		fmt.Fprintln(w, "# "+m)
 	}
-	fmt.Fprintln(w, "# auth\tcode\tkind\tdeprecated\tunit_deg\twest\tsouth\teast\tnorth\tflags\ttransform\tname\talias\tdatum\tdatum_alias\tproj")
+	fmt.Fprintln(w, "# auth\tcode\tkind\tdeprecated\tunit_deg\twest\tsouth\teast\tnorth\tflags\ttransform\tname\talias\tdatum\tdatum_alias\tdatum_key\tops\tproj")
 	num := func(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
 	for _, c := range list {
 		dep := "0"
@@ -613,7 +545,7 @@ func write(path string, meta []string, list []*crs) error {
 		}
 		fields := []string{c.auth, c.code, c.kind, dep, num(c.unitDeg),
 			area[0], area[1], area[2], area[3], c.flags, c.transform, clean(c.name),
-			clean(c.alias), clean(c.datum), clean(c.datumAlias), proj}
+			clean(c.alias), clean(c.datum), clean(c.datumAlias), c.datumKey, c.list, proj}
 		fmt.Fprintln(w, strings.Join(fields, "\t"))
 	}
 	if err := w.Flush(); err != nil {
