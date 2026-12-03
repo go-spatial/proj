@@ -479,6 +479,12 @@ func (sys *System) processMeridian() error {
 		} else {
 			value = name
 		}
+		// decimal degrees (as PROJ writes them, possibly negative), or
+		// DMS
+		if d, err := strconv.ParseFloat(value, 64); err == nil {
+			sys.FromGreenwich = d * support.DegToRad
+			return nil
+		}
 		f, err := support.DMSToR(value)
 		if err != nil {
 			return err
