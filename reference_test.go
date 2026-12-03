@@ -114,6 +114,7 @@ func TestReferenceProjections(t *testing.T) {
 			res.ok = false
 			continue
 		}
+		projOnly(src, dst)
 		tr, err := NewTransformer(src, dst)
 		if err != nil {
 			t.Fatal(err)
@@ -217,46 +218,135 @@ func TestReferenceProjections(t *testing.T) {
 	}
 }
 
+// TestReferenceDatumShifts compares datum transformations with cs2cs run
+// with authority codes and no grids (see internal/cmd/genreference): the
+// Transformer must choose the operation PROJ chooses for each point.
 func TestReferenceDatumShifts(t *testing.T) {
 	rows := readGzLines(t, "testdata/reference.tsv.gz")
-	wgs84, err := FromEPSG(4326)
-	if err != nil {
-		t.Fatal(err)
+	crs := map[string]*CRS{}
+	get := func(id string) *CRS {
+		if c, ok := crs[id]; ok {
+			return c
+		}
+		c, err := Parse(id)
+		if err != nil {
+			t.Errorf("%s: %v", id, err)
+		}
+		crs[id] = c
+		return c
 	}
-	var maxErr float64
-	var maxID string
-	n := 0
+	trs := map[[2]string]*Transformer{}
+	type stat struct {
+		n          int
+		max        float64
+		at         string
+		failed     int
+		operations map[string]bool
+	}
+	groups := map[string]*stat{}
 	for _, r := range rows {
-		if r[0] != "S" {
+		if r[0] != "T" {
 			continue
 		}
-		src, err := Parse(r[1])
+		group, srcID, dstID := r[1], r[2], r[3]
+		src, dst := get(srcID), get(dstID)
+		if src == nil || dst == nil {
+			continue
+		}
+		tr := trs[[2]string{srcID, dstID}]
+		if tr == nil {
+			tr, _ = NewTransformer(src, dst)
+			trs[[2]string{srcID, dstID}] = tr
+		}
+		st := groups[group]
+		if st == nil {
+			st = &stat{operations: map[string]bool{}}
+			groups[group] = st
+		}
+		x0, y0 := atof(t, r[4]), atof(t, r[5])
+		wx, wy := atof(t, r[6]), atof(t, r[7])
+		x, y, err := tr.TransformPoint(x0, y0)
 		if err != nil {
-			t.Errorf("%s: %v", r[1], err)
+			t.Errorf("%s -> %s: %v %v: %v", srcID, dstID, x0, y0, err)
+			st.failed++
 			continue
 		}
-		tr, _ := NewTransformer(src, wgs84)
-		if !tr.Accuracy().DatumShift {
-			t.Errorf("%s: no datum shift", r[1])
-			continue
+		var e float64
+		if dst.geog {
+			e = math.Hypot(math.Remainder(x-wx, 360)*math.Cos(wy*math.Pi/180), y-wy) * degMetres
+		} else {
+			e = math.Hypot(x-wx, y-wy) * dst.sys.ToMeter
 		}
-		lon, lat := atof(t, r[3]), atof(t, r[4])
-		x, y, err := tr.TransformPoint(lon, lat)
-		if err != nil {
-			t.Errorf("%s: %v", r[1], err)
-			continue
+		if op, ok := tr.OperationAt(x0, y0); ok {
+			st.operations[op.Name] = true
 		}
-		wx, wy := atof(t, r[5]), atof(t, r[6])
-		e := math.Hypot((x-wx)*math.Cos(lat*math.Pi/180), y-wy) * degMetres
-		if e > maxErr {
-			maxErr, maxID = e, r[1]
+		st.n++
+		if e > st.max {
+			st.max, st.at = e, srcID+" -> "+dstID+" at "+r[4]+" "+r[5]
 		}
 		if e > refShiftTol {
-			t.Errorf("%s: %v %v -> %.9f %.9f, PROJ %.9f %.9f (%.3g m)", r[1], lon, lat, x, y, wx, wy, e)
+			op, _ := tr.OperationAt(x0, y0)
+			t.Errorf("%s -> %s: %v %v -> %.9f %.9f, PROJ %.9f %.9f (%.3g m, %s)", srcID, dstID, x0, y0, x, y, wx, wy, e, op.Name)
 		}
-		n++
 	}
-	t.Logf("datum shifts: %d points, max difference from PROJ %.3g m (%s)", n, maxErr, maxID)
+	var names []string
+	for g := range groups {
+		names = append(names, g)
+	}
+	sort.Strings(names)
+	for _, g := range names {
+		st := groups[g]
+		t.Logf("%-16s %5d points, %3d operations used, max difference from cs2cs %.2g m (%s)",
+			g, st.n, len(st.operations), st.max, st.at)
+	}
+}
+
+// TestReferencePivotLists compares the operations built through WGS 84,
+// for datums the registry has no direct operation between, with the
+// list projinfo gives.
+func TestReferencePivotLists(t *testing.T) {
+	rows := readGzLines(t, "testdata/reference.tsv.gz")
+	same, total := 0, 0
+	for _, r := range rows {
+		if r[0] != "L" {
+			continue
+		}
+		src, err1 := Parse(r[1])
+		dst, err2 := Parse(r[2])
+		if err1 != nil || err2 != nil {
+			continue
+		}
+		tr, _ := NewTransformer(src, dst)
+		var got []string
+		for _, o := range tr.Accuracy().Operations {
+			got = append(got, o.Name)
+		}
+		want := strings.Split(r[3], "|")
+		for i := range want {
+			// PROJ names the ballpark offset after the two CRSs
+			if strings.HasPrefix(want[i], "Ballpark geographic offset") {
+				want[i] = "Ballpark geographic offset"
+			}
+		}
+		total++
+		if strings.Join(got, "|") == strings.Join(want, "|") {
+			same++
+			continue
+		}
+		// the same operations in another order still choose the same
+		// operation for every point except where areas and accuracies
+		// tie, so report them apart
+		g2 := append([]string(nil), got...)
+		w2 := append([]string(nil), want...)
+		sort.Strings(g2)
+		sort.Strings(w2)
+		kind := "different operations"
+		if strings.Join(g2, "|") == strings.Join(w2, "|") {
+			kind = "same operations, other order"
+		}
+		t.Logf("%s -> %s: %s\n  got:  %s\n  PROJ: %s", r[1], r[2], kind, strings.Join(got, " | "), strings.Join(want, " | "))
+	}
+	t.Logf("operation lists through WGS 84: %d of %d as PROJ's", same, total)
 }
 
 func TestReferenceWKT(t *testing.T) {
@@ -297,6 +387,8 @@ func TestReferenceWKT(t *testing.T) {
 		if projTerm(ref.def, "towgs84") == projTerm(c.def, "towgs84") {
 			sameShift++
 		}
+		projOnly(g1, ref)
+		projOnly(g2, c)
 		t1, _ := NewTransformer(g1, ref)
 		t2, _ := NewTransformer(g2, c)
 		x1, y1, err1 := t1.TransformPoint(cx, cy)
@@ -317,6 +409,15 @@ func TestReferenceWKT(t *testing.T) {
 	}
 	t.Logf("WKT: %d of %d projections match the registry definition (max %.3g m); %d with the registry's datum shift",
 		ok, total, maxErr, sameShift)
+}
+
+// projOnly gives g the datum of c and drops both CRSs' candidate
+// operations, so that a Transformer between them only projects.
+func projOnly(g, c *CRS) {
+	g.datum = c.datum
+	for _, x := range []*CRS{g, c} {
+		x.wgsOps, x.onWGS84, x.datumKey = nil, false, ""
+	}
 }
 
 // geographicDef is the geographic CRS on the ellipsoid of a PROJ string,

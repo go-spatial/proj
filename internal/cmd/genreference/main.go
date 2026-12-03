@@ -9,20 +9,38 @@
 // compare against, by running PROJ's cs2cs and projinfo on the entries of
 // the embedded registry. The tests themselves do not need PROJ.
 //
+// PROJ must not see any grid file, so that cs2cs does what it does
+// without grids (which is what the library reproduces): point PROJ_DATA
+// at a directory that holds only proj.db (and proj.ini) and HOME at an
+// empty directory. The command refuses to run when it finds grid files
+// in PROJ's search path, and always switches the network off
+// (PROJ_NETWORK=OFF).
+//
 // It writes two gzip compressed, tab separated files:
 //
-// reference.tsv.gz, one line per point:
+// reference.tsv.gz, one line per point or list:
 //
-//	P  id  src  lon  lat  x  y  ilon  ilat
-//	S  id  -    lon  lat  lon84  lat84
+//	P  id     src  lon  lat  x   y  ilon  ilat
+//	T  group  src  dst  x    y   ox oy
+//	L  src    dst  names
 //
 // A P line checks a projection: src is a geographic CRS on the same
-// ellipsoid and with the same +towgs84 as the projected CRS id, so no
-// datum shift happens, and (lon, lat) in src goes to (x, y) in id. An S
-// line checks a datum shift: (lon, lat) in the geographic CRS id goes to
-// (lon84, lat84) in EPSG:4326; (ilon, ilat) is PROJ's inverse of (x, y),
-// or "*" where PROJ's inverse fails. Both sides use the registry's PROJ strings,
-// so PROJ applies the same +towgs84 terms and no grid.
+// ellipsoid as the projected CRS id, both without datum terms, so no
+// datum transformation happens, and (lon, lat) in src goes to (x, y) in
+// id; (ilon, ilat) is PROJ's inverse of (x, y), or "*" where PROJ's
+// inverse fails.
+//
+// A T line checks a datum transformation: cs2cs with the authority codes
+// src and dst takes (x, y) to (ox, oy), all in the library's axis order
+// (longitude first, easting first). group names the datum family for the
+// test's summary. The points are three in the area of use of every
+// geographic CRS (to EPSG:4326), grids of points over the areas of CRSs
+// with many candidate operations, projected CRSs from and to EPSG:4326,
+// and pairs of CRSs on two datums other than WGS 84.
+//
+// An L line holds the names of the operations PROJ lists (projinfo,
+// without grids) between two geographic CRSs whose datums have no
+// direct operation, in PROJ's order, separated by "|".
 //
 // wkt.tsv.gz, one line per WKT: id, flavour (ESRI or OGC), and the WKT1
 // text from projinfo with the AUTHORITY of the CRS itself removed, so that
@@ -30,7 +48,8 @@
 //
 // Usage:
 //
-//	go run ./internal/cmd/genreference -o testdata
+//	PROJ_DATA=/path/to/dir-with-only-proj.db HOME=/path/to/empty \
+//	  go run ./internal/cmd/genreference -o testdata
 package main
 
 import (
@@ -62,6 +81,9 @@ func main() {
 		wktEvery = flag.Int("wkt-every", 10, "write the WKT of every n-th projected CRS")
 	)
 	flag.Parse()
+	if err := checkNoGrids(*projinfo); err != nil {
+		log.Fatal(err)
+	}
 
 	var jobs []*job
 	nproj := 0
@@ -69,14 +91,9 @@ func main() {
 		if e.Proj == "" || e.Deprecated || e.Kind == registry.Geographic3D {
 			continue
 		}
-		switch e.Kind {
-		case registry.Projected:
+		if e.Kind == registry.Projected {
 			jobs = append(jobs, &job{e: e, kind: "P", wkt: nproj%*wktEvery == 0})
 			nproj++
-		case registry.Geographic:
-			if t := term(e.Proj, "towgs84"); t != "" && t != "0,0,0" {
-				jobs = append(jobs, &job{e: e, kind: "S"})
-			}
 		}
 	}
 	log.Printf("%d jobs", len(jobs))
@@ -119,6 +136,8 @@ func main() {
 			nwkt++
 		}
 	}
+	nt, nl := g.datumReference(&ref, *workers)
+	log.Printf("%d datum transformation points, %d operation lists", nt, nl)
 	if err := writeGz(filepath.Join(*out, "reference.tsv.gz"), ref.Bytes()); err != nil {
 		log.Fatal(err)
 	}
@@ -202,14 +221,7 @@ func points(e *registry.Entry) [][2]float64 {
 func (g *gen) run(j *job) {
 	e := j.e
 	pts := points(e)
-	var src, dst string
-	switch j.kind {
-	case "P":
-		src, dst = geographic(e.Proj), e.Proj
-	case "S":
-		w, _ := registry.Lookup("EPSG", "4326")
-		src, dst = e.Proj, w.Proj
-	}
+	src, dst := geographic(e.Proj), e.Proj
 	var in strings.Builder
 	for _, p := range pts {
 		fmt.Fprintf(&in, "%s %s\n", fnum(p[0]), fnum(p[1]))
@@ -228,7 +240,7 @@ func (g *gen) run(j *job) {
 	args = append(args, strings.Fields(csDst)...)
 	cmd := exec.Command(g.cs2cs, args...)
 	cmd.Stdin = strings.NewReader(in.String())
-	cmd.Env = append(os.Environ(), "PROJ_NETWORK=OFF")
+	cmd.Env = projEnv()
 	b, err := cmd.Output()
 	if err != nil {
 		log.Printf("%s: cs2cs: %v", e.ID(), err)
@@ -268,7 +280,7 @@ func (g *gen) run(j *job) {
 		args = append(args, strings.Fields(csSrc)...)
 		cmd := exec.Command(g.cs2cs, args...)
 		cmd.Stdin = strings.NewReader(in.String())
-		cmd.Env = append(os.Environ(), "PROJ_NETWORK=OFF")
+		cmd.Env = projEnv()
 		b, _ := cmd.Output()
 		for _, l := range strings.Split(strings.TrimSpace(string(b)), "\n") {
 			f := strings.Fields(l)
