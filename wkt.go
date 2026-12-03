@@ -269,13 +269,7 @@ func finishWKT(name, def string, datumEntry *registry.Entry) (*CRS, error) {
 	}
 	c.name = name
 	if datumEntry != nil {
-		c.flags = datumEntry.Flags
-		if datumEntry.Flags&registry.GridNeeded != 0 {
-			c.notes = append(c.notes, "datum taken from "+datumEntry.ID()+": the best transformation to WGS 84 uses a grid; the Helmert fallback ("+datumEntry.Transform+") is used")
-		}
-		if datumEntry.Flags&registry.NotHelmert != 0 {
-			c.notes = append(c.notes, "datum taken from "+datumEntry.ID()+": the best transformation to WGS 84 is not a Helmert transformation")
-		}
+		c.setDatumFrom(datumEntry, "datum taken from "+datumEntry.ID())
 	}
 	return c, nil
 }
@@ -347,7 +341,7 @@ func geogcsProj(g *wktNode) (string, *registry.Entry, error) {
 			b.WriteString(" +towgs84=" + t)
 		} else if projTerm(entry.Proj, "nadgrids") == "@null" {
 			b.WriteString(" +nadgrids=@null")
-		} else {
+		} else if _, ok := entry.ToWGS84(); !ok {
 			entry = nil
 		}
 	}

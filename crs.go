@@ -44,6 +44,11 @@ type CRS struct {
 	flags registry.Flags
 	area  *Bounds
 
+	// datum operations from the registry (see datumops.go)
+	datumKey string           // "EPSG:6269", or ""
+	wgsOps   *registry.OpList // candidates to WGS 84, nil when none known
+	onWGS84  bool             // the datum is WGS 84
+
 	// geographic axis order (see setGeogAxis)
 	axisIndex [2]int
 	axisSign  [2]float64
@@ -91,20 +96,35 @@ func fromEntry(e *registry.Entry) (*CRS, error) {
 	}
 	c.name = e.Name
 	c.id = e.ID()
-	c.flags = e.Flags
-	if e.Flags&registry.GridNeeded != 0 {
-		c.notes = append(c.notes, e.ID()+": the best transformation to WGS 84 uses a grid; the Helmert fallback ("+e.Transform+") is used")
-	}
-	if e.Flags&registry.NotHelmert != 0 {
-		c.notes = append(c.notes, e.ID()+": the best transformation to WGS 84 is not a Helmert transformation")
-	}
-	if e.Flags&registry.BallparkOnly != 0 {
-		c.notes = append(c.notes, e.ID()+": no transformation to WGS 84 is known")
-	}
+	c.setDatumFrom(e, e.ID())
 	if e.HasArea {
 		c.area = &Bounds{e.West, e.South, e.East, e.North}
 	}
 	return c, nil
+}
+
+// setDatumFrom takes the datum operations of a registry entry: its
+// candidate operations to WGS 84 replace the +towgs84 of its PROJ
+// string. label names the entry in notes.
+func (c *CRS) setDatumFrom(e *registry.Entry, label string) {
+	c.flags = e.Flags
+	c.datumKey = e.DatumKey
+	if l, ok := e.ToWGS84(); ok {
+		if len(l.Ops) == 0 && l.Flags == 0 {
+			c.onWGS84 = true
+		} else {
+			c.wgsOps = l
+		}
+	}
+	if e.Flags&registry.GridNeeded != 0 {
+		c.notes = append(c.notes, label+": PROJ knows a grid-based transformation to WGS 84, used when its grid is installed; only the grid-free candidates are used here")
+	}
+	if e.Flags&registry.NotHelmert != 0 {
+		c.notes = append(c.notes, label+": a grid-free transformation to WGS 84 that is not made of Helmert steps is left out of the candidates")
+	}
+	if e.Flags&registry.BallparkOnly != 0 {
+		c.notes = append(c.notes, label+": no transformation to WGS 84 is known; coordinates are taken as they are (ballpark)")
+	}
 }
 
 // FromProjString returns the CRS described by a PROJ string such as

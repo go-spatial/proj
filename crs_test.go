@@ -26,7 +26,8 @@ func TestTransformerBasic(t *testing.T) {
 		{"EPSG:4326", "EPSG:27700", [2]float64{-0.1278, 51.5074}, [2]float64{530028.746949, 180380.094251}, true},
 		{"EPSG:4326", "EPSG:3857", [2]float64{-0.1278, 51.5074}, [2]float64{-14226.630923, 6711542.475588}, false},
 		{"EPSG:4326", "EPSG:32633", [2]float64{15, 50}, [2]float64{500000.000000, 5538630.702867}, false},
-		{"EPSG:4326", "EPSG:5514", [2]float64{15, 50}, [2]float64{-703017.435907, -1058153.575987}, true},
+		// S-JTSK: PROJ chooses S-JTSK to WGS 84 (5) or (1) in Czechia
+		{"EPSG:4326", "EPSG:5514", [2]float64{15, 50}, [2]float64{-703011.881903, -1058147.274049}, true},
 		{"EPSG:4326", "EPSG:2065", [2]float64{15, 50}, [2]float64{1058147.274049, 703011.881903}, true},
 	}
 	for _, tt := range tests {
@@ -181,16 +182,18 @@ func TestAccuracy(t *testing.T) {
 	}{
 		// same datum (NAD83): no shift, exact
 		{"EPSG:2229", "EPSG:4269", false, false, ""},
-		// NAD83 and WGS 84 are taken as coincident
-		{"EPSG:2229", "EPSG:4326", false, false, ""},
-		// ETRS89 likewise
+		// NAD83 to WGS 84 in California: PROJ's grid-free choice is the
+		// null transformation NAD83 to WGS 84 (1); with the HARN grids
+		// installed it would use NAD83 to WGS 84 (54) instead
+		{"EPSG:2229", "EPSG:4326", false, true, "grid-based"},
+		// ETRS89: a single null transformation, nothing better known
 		{"EPSG:25832", "EPSG:4326", false, false, ""},
 		// Amersfoort: a 7 parameter shift, PROJ's best is that Helmert
 		{"EPSG:28992", "EPSG:4326", true, false, ""},
-		// OSGB36: PROJ's best is the OSTN15 grid; the Helmert is used
-		{"EPSG:27700", "EPSG:4326", true, true, "uses a grid"},
+		// OSGB36: PROJ's best is the OSTN15 grid; Helmerts are used
+		{"EPSG:27700", "EPSG:4326", true, true, "grid-based"},
 		// NAD27: PROJ's best transformation uses a grid
-		{"EPSG:26711", "EPSG:4326", true, true, "uses a grid"},
+		{"EPSG:26711", "EPSG:4326", true, true, "grid-based"},
 		// two NAD27 systems: same datum, nothing skipped
 		{"EPSG:26711", "EPSG:4267", false, false, ""},
 		// Anguilla 1957: no Helmert to WGS 84 is known
@@ -235,6 +238,10 @@ func TestTransformerProjectedToProjected(t *testing.T) {
 var refOSGBtoL93 = [2]float64{482252.560164, 7161372.784115}
 
 func benchmarkTransform(b *testing.B, src, dst int) {
+	benchmarkTransformAt(b, src, dst, -118.25, 34.05)
+}
+
+func benchmarkTransformAt(b *testing.B, src, dst int, lon, lat float64) {
 	s, _ := FromEPSG(src)
 	d, _ := FromEPSG(dst)
 	tr, _ := NewTransformer(s, d)
@@ -243,7 +250,7 @@ func benchmarkTransform(b *testing.B, src, dst int) {
 	b.ResetTimer()
 	for i := 0; i < b.N; i++ {
 		for j := 0; j < len(xy); j += 2 {
-			xy[j], xy[j+1] = -118.25+float64(j)*1e-5, 34.05
+			xy[j], xy[j+1] = lon+float64(j)*1e-5, lat
 		}
 		_ = tr.Transform(xy)
 	}
@@ -253,6 +260,17 @@ func benchmarkTransform(b *testing.B, src, dst int) {
 func BenchmarkTransformLCC(b *testing.B)        { benchmarkTransform(b, 4326, 2229) }
 func BenchmarkTransformUTM(b *testing.B)        { benchmarkTransform(b, 4326, 32611) }
 func BenchmarkTransformDatumShift(b *testing.B) { benchmarkTransform(b, 4326, 26711) }
+
+// one candidate operation (Amersfoort to WGS 84 (4))
+func BenchmarkTransformShiftSingle(b *testing.B) { benchmarkTransformAt(b, 4326, 28992, 5.1, 52.1) }
+
+// many candidate operations (ED50 in Spain, NAD83 in California)
+func BenchmarkTransformShiftMultiED50(b *testing.B) {
+	benchmarkTransformAt(b, 4326, 23030, -3.7, 40.4)
+}
+func BenchmarkTransformShiftMultiNAD83(b *testing.B) {
+	benchmarkTransformAt(b, 4326, 2227, -122.4, 37.8)
+}
 
 func TestTransformerConcurrent(t *testing.T) {
 	src, _ := FromEPSG(4326)

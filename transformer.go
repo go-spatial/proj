@@ -10,6 +10,7 @@ package proj
 import (
 	"errors"
 	"math"
+	"sync/atomic"
 
 	"github.com/go-spatial/proj/core"
 	"github.com/go-spatial/proj/support"
@@ -18,20 +19,32 @@ import (
 // Transformer converts coordinates from one CRS to another.
 //
 // The path is: inverse projection of the source (or the source's
-// longitude and latitude), then, when the datums differ, a datum shift
-// through earth-centred coordinates using each side's +towgs84 (3 or 7
-// parameter Helmert), then the forward projection of the target. No grid
-// shift is ever applied; Accuracy reports when one was skipped. The WGS 84
-// and NAD83 datum families are treated as coincident.
+// longitude and latitude), then, when the datums differ, a datum
+// transformation, then the forward projection of the target.
+//
+// The datum transformation is chosen per point the way PROJ's
+// proj_create_crs_to_crs and proj_trans choose it when no grid is
+// installed: the Transformer holds every candidate operation PROJ would
+// consider (null transformations, 3 and 7 parameter Helmert
+// transformations and their combinations through WGS 84, from the
+// embedded registry), and for each point it applies the one with the best
+// accuracy among those whose area of use holds the point (see
+// OperationAt). An explicit +towgs84 in a PROJ string, or a TOWGS84 in
+// WKT, is used as the only operation for that side. No grid shift is
+// ever applied; Accuracy reports when PROJ would use one if its grid were
+// installed.
 //
 // Heights are not carried: input points are taken at height 0 on the
 // source ellipsoid, as cs2cs does with two-dimensional input.
 //
-// A Transformer is immutable and safe for concurrent use; Transform does
-// not allocate and takes no locks.
+// A Transformer is safe for concurrent use; Transform does not allocate
+// and takes no locks.
 type Transformer struct {
 	src, dst *CRS
-	shift    bool
+	ops      []candidate
+	ch       chooser
+	identity bool         // the one operation changes nothing
+	last     atomic.Int32 // operation used last, tested first
 	acc      Accuracy
 }
 
@@ -39,16 +52,41 @@ type Transformer struct {
 // transformation between the same two systems.
 type Accuracy struct {
 	// Approximate is true when the result may differ from PROJ's best
-	// transformation by more than the projection arithmetic: a grid
-	// shift was skipped, a datum is not known in terms of WGS 84 (so no
-	// shift was applied), or the best transformation is one that cannot
-	// be written as a Helmert transformation. Helmert transformations
+	// transformation by more than the projection arithmetic: PROJ would
+	// use a grid-based transformation if its grid were installed, a datum
+	// is not known in terms of WGS 84 (so no shift is applied), only a
+	// ballpark offset is known, or PROJ lists a grid-free transformation
+	// that is not made of Helmert steps. Without grids, the Transformer
+	// chooses the operation PROJ chooses; Helmert transformations
 	// themselves are typically good to a few metres.
 	Approximate bool
-	// DatumShift is true when a Helmert datum shift is applied.
+	// DatumShift is true when a datum transformation may be applied.
 	DatumShift bool
+	// Metres is the worst accuracy, in metres, of the candidate
+	// operations other than ballpark offsets: the accuracy the result can
+	// be relied on to. It is 0 when no datum transformation is involved
+	// and negative when no candidate has a known accuracy.
+	Metres float64
+	// Operations lists the candidate datum operations in PROJ's order.
+	Operations []Operation
 	// Notes say why the result is approximate.
 	Notes []string
+}
+
+// Operation describes a datum operation a Transformer may apply.
+type Operation struct {
+	Name string
+	// Code is the authority code ("EPSG:1188", "INVERSE(EPSG):1188"), or
+	// "" for an operation built from others.
+	Code string
+	// Accuracy in metres; negative when unknown.
+	Accuracy float64
+	// Area of use in degrees (MinX greater than MaxX across the
+	// antimeridian); HasArea is false for the whole world.
+	Area    Bounds
+	HasArea bool
+	// Ballpark: no known transformation; coordinates are kept as they are.
+	Ballpark bool
 }
 
 // Errors returned by Transform for individual points.
@@ -65,35 +103,83 @@ func NewTransformer(src, dst *CRS) (*Transformer, error) {
 		return nil, errors.New("proj: nil CRS")
 	}
 	t := &Transformer{src: src, dst: dst}
-	sd, dd := &src.datum, &dst.datum
-
-	switch {
-	case sd.kind == datumUnknown && dd.kind == datumUnknown:
-		if math.Abs(sd.a-dd.a) > 1e-6 || math.Abs(sd.es-dd.es) > 5e-11 || sd.grids != dd.grids {
-			t.acc.Approximate = true
-			t.acc.Notes = append(t.acc.Notes, "datums of both systems unknown in terms of WGS 84; no datum shift applied")
+	cands, known := operations(src, dst)
+	if !known {
+		sd, dd := &src.datum, &dst.datum
+		if src.side().kind == sideUnknown && dst.side().kind == sideUnknown {
+			if math.Abs(sd.a-dd.a) > 1e-6 || math.Abs(sd.es-dd.es) > 5e-11 || sd.grids != dd.grids {
+				t.acc.Approximate = true
+				t.acc.Notes = append(t.acc.Notes, "datums of both systems unknown in terms of WGS 84; no datum shift applied")
+			}
+			return t, nil
 		}
-	case sd.kind == datumUnknown || dd.kind == datumUnknown:
 		t.acc.Approximate = true
 		for _, c := range []*CRS{src, dst} {
-			if c.datum.kind == datumUnknown {
+			if c.side().kind == sideUnknown {
 				t.acc.Notes = append(t.acc.Notes, "datum of "+c.label()+" unknown in terms of WGS 84; no datum shift applied")
 				t.acc.Notes = append(t.acc.Notes, c.notes...)
 			}
 		}
-	case sd.sameAs(dd):
-		// same datum: no shift, nothing to report
-	default:
-		t.shift = true
-		t.acc.DatumShift = true
-		for _, c := range []*CRS{src, dst} {
-			if len(c.notes) > 0 {
-				t.acc.Approximate = true
-				t.acc.Notes = append(t.acc.Notes, c.notes...)
-			}
+		return t, nil
+	}
+	if len(cands) == 0 {
+		return t, nil
+	}
+	// a single operation that changes nothing needs no work per point
+	if len(cands) == 1 && cands[0].identity() {
+		t.ops, t.identity = cands, true
+		t.acc.Operations = []Operation{cands[0].info()}
+		t.acc.Metres = math.Max(cands[0].acc, 0)
+		t.addNotes()
+		return t, nil
+	}
+	t.ops = cands
+	t.ch.lonAxis = -1
+	if src.geog {
+		t.ch.lonAxis = 0
+		if src.axisSwap && src.axisIndex[1] == 0 {
+			t.ch.lonAxis = 1
 		}
 	}
+	if len(cands) > 1 {
+		t.ch.ops = prepare(t.ops, src, dst)
+		t.ch.setRivals()
+		if len(t.ch.ops) == 0 {
+			// no area could be expressed: PROJ falls back to the first
+			t.ops = t.ops[:1]
+		} else if len(t.ch.ops) == 1 {
+			t.ops = []candidate{*t.ch.ops[0].c}
+		}
+		if len(t.ops) == 1 {
+			t.ch.ops = nil
+		}
+	}
+
+	t.acc.DatumShift = true
+	worst, known2 := 0.0, false
+	for i := range t.ops {
+		c := &t.ops[i]
+		t.acc.Operations = append(t.acc.Operations, c.info())
+		if !c.ballpark && c.acc >= 0 {
+			worst, known2 = math.Max(worst, c.acc), true
+		}
+	}
+	t.acc.Metres = worst
+	if !known2 {
+		t.acc.Metres = -1
+	}
+	t.addNotes()
 	return t, nil
+}
+
+// addNotes carries the notes of both systems into Accuracy.
+func (t *Transformer) addNotes() {
+	for _, c := range []*CRS{t.src, t.dst} {
+		if len(c.notes) > 0 && c.side().kind != sideWGS84 {
+			t.acc.Approximate = true
+			t.acc.Notes = append(t.acc.Notes, c.notes...)
+		}
+	}
 }
 
 func (c *CRS) label() string {
@@ -113,6 +199,7 @@ func (t *Transformer) Target() *CRS { return t.dst }
 func (t *Transformer) Accuracy() Accuracy {
 	a := t.acc
 	a.Notes = append([]string(nil), t.acc.Notes...)
+	a.Operations = append([]Operation(nil), t.acc.Operations...)
 	return a
 }
 
@@ -135,8 +222,10 @@ func (t *Transformer) Transform(xy []float64) error {
 		return ErrOddLength
 	}
 	var first error
+	last := t.last.Load()
+	defer func() { t.last.Store(last) }()
 	for i := 0; i < len(xy); i += 2 {
-		x, y, err := t.point(xy[i], xy[i+1])
+		x, y, err := t.point(xy[i], xy[i+1], &last)
 		if err != nil {
 			if first == nil {
 				first = err
@@ -150,19 +239,40 @@ func (t *Transformer) Transform(xy []float64) error {
 
 // TransformPoint converts one point.
 func (t *Transformer) TransformPoint(x, y float64) (float64, float64, error) {
-	return t.point(x, y)
+	last := t.last.Load()
+	x, y, err := t.point(x, y, &last)
+	t.last.Store(last)
+	return x, y, err
 }
 
-func (t *Transformer) point(x, y float64) (float64, float64, error) {
+func (t *Transformer) point(x, y float64, last *int32) (float64, float64, error) {
 	lam, phi, err := t.src.toGeodetic(x, y)
 	if err != nil {
 		return 0, 0, err
 	}
-	if t.shift {
-		gx, gy, gz := t.src.datum.toWGS84(lam, phi)
-		lam, phi = t.dst.datum.fromWGS84(gx, gy, gz)
+	switch {
+	case t.identity:
+	case len(t.ops) == 1:
+		lam, phi = t.ops[0].apply(lam, phi)
+	case len(t.ops) > 1:
+		lam, phi = t.ch.ops[t.ch.pick(x, y, last)].c.apply(lam, phi)
 	}
 	return t.dst.fromGeodetic(lam, phi)
+}
+
+// OperationAt returns the datum operation Transform applies to the
+// source point (x, y), chosen as PROJ's proj_trans chooses among
+// candidate operations. ok is false when no datum operation is involved
+// (the same datum on both sides, or a datum unknown in terms of WGS 84).
+// It is meant for diagnostics; Transform does not call it.
+func (t *Transformer) OperationAt(x, y float64) (op Operation, ok bool) {
+	switch {
+	case len(t.ops) == 1:
+		return t.ops[0].info(), true
+	case len(t.ops) > 1:
+		return t.ch.ops[t.ch.full(x, y)].c.info(), true
+	}
+	return Operation{}, false
 }
 
 // toGeodetic returns Greenwich longitude and latitude in radians.
@@ -237,12 +347,13 @@ func (t *Transformer) TransformBounds(b Bounds, densify int) (Bounds, error) {
 	// half a turn. The unwrapped range tells a rectangle that crosses the
 	// antimeridian from one that spans most of the globe.
 	var prev, lo, hi float64
+	var lastB int32
 	valid := 0
 	add := func(x, y float64) {
 		if t.src.geog && x > 180 {
 			x -= 360
 		}
-		ox, oy, err := t.point(x, y)
+		ox, oy, err := t.point(x, y, &lastB)
 		if err != nil || math.IsNaN(ox) || math.IsNaN(oy) || math.IsInf(ox, 0) || math.IsInf(oy, 0) {
 			return
 		}
@@ -288,7 +399,7 @@ func (t *Transformer) TransformBounds(b Bounds, densify int) (Bounds, error) {
 	// poles inside the source rectangle
 	inv := t.Inverse()
 	for _, lat := range []float64{90, -90} {
-		x, y, err := inv.point(0, lat)
+		x, y, err := inv.point(0, lat, &lastB)
 		if err != nil || math.IsNaN(x) {
 			continue
 		}
