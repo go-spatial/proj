@@ -9,6 +9,7 @@ package proj
 
 import (
 	"math"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -163,3 +164,92 @@ func TestTransformBounds(t *testing.T) {
 		assert.InDelta(t, 20*111319.49, b.MaxX-b.MinX, 2000)
 	}
 }
+
+func TestAccuracy(t *testing.T) {
+	mk := func(s string) *CRS {
+		c, err := Parse(s)
+		if err != nil {
+			t.Fatal(s, err)
+		}
+		return c
+	}
+	tests := []struct {
+		src, dst    string
+		shift       bool
+		approximate bool
+		note        string // substring of a note
+	}{
+		// same datum (NAD83): no shift, exact
+		{"EPSG:2229", "EPSG:4269", false, false, ""},
+		// NAD83 and WGS 84 are taken as coincident
+		{"EPSG:2229", "EPSG:4326", false, false, ""},
+		// ETRS89 likewise
+		{"EPSG:25832", "EPSG:4326", false, false, ""},
+		// Amersfoort: a 7 parameter shift, PROJ's best is that Helmert
+		{"EPSG:28992", "EPSG:4326", true, false, ""},
+		// OSGB36: PROJ's best is the OSTN15 grid; the Helmert is used
+		{"EPSG:27700", "EPSG:4326", true, true, "uses a grid"},
+		// NAD27: PROJ's best transformation uses a grid
+		{"EPSG:26711", "EPSG:4326", true, true, "uses a grid"},
+		// two NAD27 systems: same datum, nothing skipped
+		{"EPSG:26711", "EPSG:4267", false, false, ""},
+		// Anguilla 1957: no Helmert to WGS 84 is known
+		{"EPSG:2000", "EPSG:4326", false, true, "unknown"},
+		// a grid named in a PROJ string is skipped
+		{"+proj=longlat +ellps=clrk66 +nadgrids=conus", "EPSG:4326", false, true, "grid shift skipped"},
+		// ... and so is nothing when both sides name the same grids
+		{"+proj=longlat +ellps=clrk66 +nadgrids=conus", "+proj=utm +zone=11 +ellps=clrk66 +nadgrids=conus", false, false, ""},
+	}
+	for _, tt := range tests {
+		tr, err := NewTransformer(mk(tt.src), mk(tt.dst))
+		if !assert.NoError(t, err) {
+			continue
+		}
+		a := tr.Accuracy()
+		tag := tt.src + " -> " + tt.dst
+		assert.Equal(t, tt.shift, a.DatumShift, tag)
+		assert.Equal(t, tt.approximate, a.Approximate, tag)
+		assert.Equal(t, tt.approximate, tr.Approximate(), tag)
+		if tt.note != "" {
+			found := false
+			for _, n := range a.Notes {
+				found = found || strings.Contains(n, tt.note)
+			}
+			assert.True(t, found, "%s: %q", tag, a.Notes)
+		}
+	}
+}
+
+// Between two projected systems on different datums, through WGS 84.
+// Expected values from PROJ 9.9 cs2cs between the registry PROJ strings.
+func TestTransformerProjectedToProjected(t *testing.T) {
+	src, _ := FromEPSG(27700)
+	dst, _ := FromEPSG(2154)
+	tr, _ := NewTransformer(src, dst)
+	x, y, err := tr.TransformPoint(530028.746949, 180380.094251)
+	assert.NoError(t, err)
+	assert.InDelta(t, refOSGBtoL93[0], x, 0.001)
+	assert.InDelta(t, refOSGBtoL93[1], y, 0.001)
+}
+
+var refOSGBtoL93 = [2]float64{482252.560164, 7161372.784115}
+
+func benchmarkTransform(b *testing.B, src, dst int) {
+	s, _ := FromEPSG(src)
+	d, _ := FromEPSG(dst)
+	tr, _ := NewTransformer(s, d)
+	xy := make([]float64, 2*1000)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		for j := 0; j < len(xy); j += 2 {
+			xy[j], xy[j+1] = -118.25+float64(j)*1e-5, 34.05
+		}
+		_ = tr.Transform(xy)
+	}
+}
+
+// 1000 points per operation
+func BenchmarkTransformLCC(b *testing.B)        { benchmarkTransform(b, 4326, 2229) }
+func BenchmarkTransformUTM(b *testing.B)        { benchmarkTransform(b, 4326, 32611) }
+func BenchmarkTransformDatumShift(b *testing.B) { benchmarkTransform(b, 4326, 26711) }

@@ -304,13 +304,14 @@ func geogcsProj(g *wktNode) (string, *registry.Entry, error) {
 		fmt.Fprintf(&b, " +a=%s +rf=%s", fnum(a), fnum(rf))
 	}
 
-	unit := angularUnit(g)
 	if pm := g.child("PRIMEM"); pm != nil {
 		name := strings.ToLower(pm.str(0))
 		if _, ok := support.MeridiansTable[name]; ok && name != "greenwich" {
 			fmt.Fprintf(&b, " +pm=%s", name)
 		} else if v, ok := pm.num(1); ok && v != 0 {
-			fmt.Fprintf(&b, " +pm=%s", fnum(v*unit))
+			// GDAL and Esri write the prime meridian in degrees
+			// whatever the GEOGCS unit
+			fmt.Fprintf(&b, " +pm=%s", fnum(v))
 		}
 	}
 
