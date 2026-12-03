@@ -135,3 +135,12 @@ func genericInverse2D(xy core.CoordXY, fwd func(core.CoordLP) (core.CoordXY, err
 	}
 	return lp, errNoConvergence
 }
+
+// aasin is asin that clamps arguments just outside [-1, 1], as PROJ's
+// aasin; ok is false when the argument is clearly outside.
+func aasin(v float64) (float64, bool) {
+	if av := math.Abs(v); av >= 1 {
+		return math.Copysign(math.Pi/2, v), av <= 1.00000000000001
+	}
+	return math.Asin(v), true
+}

@@ -162,6 +162,17 @@ func geographic(def string) string {
 	return strings.Join(append(parts, "+no_defs"), " ")
 }
 
+// noDatum removes +towgs84 and +nadgrids from a PROJ string.
+func noDatum(def string) string {
+	var parts []string
+	for _, f := range strings.Fields(def) {
+		if !strings.HasPrefix(f, "+towgs84=") && !strings.HasPrefix(f, "+nadgrids=") {
+			parts = append(parts, f)
+		}
+	}
+	return strings.Join(parts, " ")
+}
+
 // points returns test points in the area of use: the centre and two
 // points a quarter of the way from the centre to opposite corners.
 func points(e *registry.Entry) [][2]float64 {
@@ -203,9 +214,18 @@ func (g *gen) run(j *job) {
 	for _, p := range pts {
 		fmt.Fprintf(&in, "%s %s\n", fnum(p[0]), fnum(p[1]))
 	}
-	args := append([]string{"-f", "%.10f"}, strings.Fields(src)...)
+	// For a projection, both sides drop their (identical) datum terms, so
+	// that PROJ sees one datum and applies no transformation at all. With
+	// the terms kept, PROJ would go through geocentric coordinates
+	// between the ellipsoid and the sphere of +R_A and similar, which is
+	// not what PROJ does between the authority's own definitions.
+	csSrc, csDst := src, dst
+	if j.kind == "P" {
+		csSrc, csDst = noDatum(src), noDatum(dst)
+	}
+	args := append([]string{"-f", "%.10f"}, strings.Fields(csSrc)...)
 	args = append(args, "+to")
-	args = append(args, strings.Fields(dst)...)
+	args = append(args, strings.Fields(csDst)...)
 	cmd := exec.Command(g.cs2cs, args...)
 	cmd.Stdin = strings.NewReader(in.String())
 	cmd.Env = append(os.Environ(), "PROJ_NETWORK=OFF")
@@ -243,9 +263,9 @@ func (g *gen) run(j *job) {
 		for _, r := range res {
 			fmt.Fprintf(&in, "%s %s\n", fnum(r.out[0]), fnum(r.out[1]))
 		}
-		args := append([]string{"-f", "%.12f"}, strings.Fields(dst)...)
+		args := append([]string{"-f", "%.12f"}, strings.Fields(csDst)...)
 		args = append(args, "+to")
-		args = append(args, strings.Fields(src)...)
+		args = append(args, strings.Fields(csSrc)...)
 		cmd := exec.Command(g.cs2cs, args...)
 		cmd.Stdin = strings.NewReader(in.String())
 		cmd.Env = append(os.Environ(), "PROJ_NETWORK=OFF")

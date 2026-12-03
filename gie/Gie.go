@@ -30,6 +30,8 @@ var supportedProjections = []string{
 	"poly", "cass", "eqdc", "cea",
 	"krovak", "mod_krovak", "col_urban", "eqearth", "tmerczoned", "nzmg",
 	"labrd", "ortho",
+	"sinu", "eck6", "mbtfps", "gn_sinu", "moll", "wag4", "wag5", "robin", "eck4",
+	"mill", "aitoff", "wintri", "bonne",
 }
 
 // If the proj string has one of these keys, we won't execute the Command.
