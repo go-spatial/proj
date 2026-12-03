@@ -42,7 +42,7 @@ func NewSterea(system *core.System, desc *core.OperationDescription) (core.IAlgo
 	var ok bool
 	op.gauss, op.phic0, R, ok = newGauss(system.Ellipsoid.E, system.Phi0)
 	if !ok {
-		return nil, merror.New(merror.InvalidArg, "sterea setup")
+		return nil, merror.New(merror.InvalidArg+": %s", "sterea setup")
 	}
 	op.sinc0, op.cosc0 = math.Sincos(op.phic0)
 	op.R2 = 2. * R

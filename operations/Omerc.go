@@ -85,7 +85,7 @@ func (op *Omerc) setup() error {
 			math.Abs(phi1-phi2) <= omercTol ||
 			con <= omercTol ||
 			math.Abs(math.Abs(P.Phi0)-support.PiOverTwo) <= omercTol {
-			return merror.New(merror.InvalidArg, "lat_0, lat_1 or lat_2")
+			return merror.New(merror.InvalidArg+": %s", "lat_0, lat_1 or lat_2")
 		}
 	}
 
@@ -125,12 +125,12 @@ func (op *Omerc) setup() error {
 			gamma0 = gamma
 			s := D * math.Sin(gamma0)
 			if math.Abs(s) > 1+1e-14 {
-				return merror.New(merror.InvalidArg, "gamma")
+				return merror.New(merror.InvalidArg+": %s", "gamma")
 			}
 			alphaC = support.Aasin(s)
 		}
 		if math.Abs(math.Abs(P.Phi0)-support.PiOverTwo) <= omercTol {
-			return merror.New(merror.InvalidArg, "lat_0")
+			return merror.New(merror.InvalidArg+": %s", "lat_0")
 		}
 		P.Lam0 = lamc - support.Aasin(.5*(F-1./F)*math.Tan(gamma0))/op.B
 	} else {
@@ -139,7 +139,7 @@ func (op *Omerc) setup() error {
 		F = op.E / H
 		p = (L - H) / (L + H)
 		if p == 0 {
-			return merror.New(merror.InvalidArg, "eccentricity")
+			return merror.New(merror.InvalidArg+": %s", "eccentricity")
 		}
 		J = op.E * op.E
 		J = (J - L*H) / (J + L*H)
@@ -152,7 +152,7 @@ func (op *Omerc) setup() error {
 			math.Atan(J*math.Tan(.5*op.B*(lam1-lam2))/p)/op.B)
 		denom := F - 1./F
 		if denom == 0 {
-			return merror.New(merror.InvalidArg, "eccentricity")
+			return merror.New(merror.InvalidArg+": %s", "eccentricity")
 		}
 		gamma0 = math.Atan(2. * math.Sin(op.B*support.Adjlon(lam1-P.Lam0)) / denom)
 		alphaC = support.Aasin(D * math.Sin(gamma0))

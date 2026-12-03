@@ -75,7 +75,7 @@ func tmercWantsApprox(sys *core.System) (bool, error) {
 		// meridian in PROJ; the exact algorithm is right everywhere.
 		return false, nil
 	}
-	return false, merror.New(merror.InvalidArg, "algo="+algo)
+	return false, merror.New(merror.InvalidArg+": %s", "algo="+algo)
 }
 
 // newTmercApprox sets up the Evenden/Snyder form.

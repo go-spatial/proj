@@ -45,7 +45,7 @@ func NewLaea(system *core.System, desc *core.OperationDescription) (core.IAlgori
 
 	t := math.Abs(P.Phi0)
 	if t > support.PiOverTwo+eps10 {
-		return nil, merror.New(merror.InvalidArg, "lat_0")
+		return nil, merror.New(merror.InvalidArg+": %s", "lat_0")
 	}
 	switch {
 	case math.Abs(t-support.PiOverTwo) < eps10:

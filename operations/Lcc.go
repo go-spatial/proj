@@ -64,7 +64,7 @@ func (op *Lcc) setup() error {
 		return merror.New(merror.ConicLatEqual)
 	}
 	if math.Abs(op.phi1) > support.PiOverTwo || math.Abs(op.phi2) > support.PiOverTwo {
-		return merror.New(merror.InvalidArg, "lat_1 or lat_2")
+		return merror.New(merror.InvalidArg+": %s", "lat_1 or lat_2")
 	}
 
 	sinphi := math.Sin(op.phi1)
@@ -81,7 +81,7 @@ func (op *Lcc) setup() error {
 			op.n = math.Log(m1 / support.Msfn(sinphi, math.Cos(op.phi2), PE.Es))
 			denom := math.Log(ml1 / support.Tsfn(op.phi2, sinphi, PE.E))
 			if op.n == 0 || denom == 0 {
-				return merror.New(merror.InvalidArg, "eccentricity")
+				return merror.New(merror.InvalidArg+": %s", "eccentricity")
 			}
 			op.n /= denom
 		}

@@ -35,7 +35,7 @@ type TmercZoned struct {
 func NewTmercZoned(system *core.System, desc *core.OperationDescription) (core.IAlgorithm, error) {
 	width, ok := getFloat(system.ProjString, "width")
 	if !ok || width <= 0 {
-		return nil, merror.New(merror.InvalidArg, "width")
+		return nil, merror.New(merror.InvalidArg+": %s", "width")
 	}
 	op := &TmercZoned{zoneWidth: width * math.Pi / 180}
 	op.System = system

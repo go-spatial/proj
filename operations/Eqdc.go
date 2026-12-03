@@ -44,7 +44,7 @@ func NewEqdc(system *core.System, desc *core.OperationDescription) (core.IAlgori
 	op.phi1, _ = getAngle(P.ProjString, "lat_1")
 	op.phi2, _ = getAngle(P.ProjString, "lat_2")
 	if math.Abs(op.phi1) > support.PiOverTwo || math.Abs(op.phi2) > support.PiOverTwo {
-		return nil, merror.New(merror.InvalidArg, "lat_1 or lat_2")
+		return nil, merror.New(merror.InvalidArg+": %s", "lat_1 or lat_2")
 	}
 	if math.Abs(op.phi1+op.phi2) < eps10 {
 		return nil, merror.New(merror.ConicLatEqual)
@@ -61,11 +61,11 @@ func NewEqdc(system *core.System, desc *core.OperationDescription) (core.IAlgori
 			sinphi, cosphi = math.Sincos(op.phi2)
 			ml2 := support.Mlfn(op.phi2, sinphi, cosphi, op.en)
 			if ml1 == ml2 {
-				return nil, merror.New(merror.InvalidArg, "eccentricity")
+				return nil, merror.New(merror.InvalidArg+": %s", "eccentricity")
 			}
 			op.n = (m1 - support.Msfn(sinphi, cosphi, PE.Es)) / (ml2 - ml1)
 			if op.n == 0 {
-				return nil, merror.New(merror.InvalidArg, "eccentricity")
+				return nil, merror.New(merror.InvalidArg+": %s", "eccentricity")
 			}
 		}
 		op.c = ml1 + m1/op.n

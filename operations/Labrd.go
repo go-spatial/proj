@@ -34,7 +34,7 @@ func NewLabrd(system *core.System, desc *core.OperationDescription) (core.IAlgor
 	P := system
 	PE := P.Ellipsoid
 	if P.Phi0 == 0 {
-		return nil, merror.New(merror.InvalidArg, "lat_0 should be different from 0")
+		return nil, merror.New(merror.InvalidArg+": %s", "lat_0 should be different from 0")
 	}
 	op := &Labrd{}
 	op.System = system

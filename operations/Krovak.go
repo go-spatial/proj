@@ -105,7 +105,7 @@ func newKrovak(P *core.System, modified bool) (core.IAlgorithm, error) {
 	g := math.Pow((1.+e*math.Sin(P.Phi0))/(1.-e*math.Sin(P.Phi0)), op.alpha*e/2.)
 	t := math.Tan(P.Phi0/2. + math.Pi/4)
 	if t == 0.0 {
-		return nil, merror.New(merror.InvalidArg, "lat_0")
+		return nil, merror.New(merror.InvalidArg+": %s", "lat_0")
 	}
 	op.k = math.Tan(u0/2.+math.Pi/4) / math.Pow(t, op.alpha) * g
 	n0 := math.Sqrt(1.-es) / (1. - es*math.Pow(math.Sin(P.Phi0), 2))
