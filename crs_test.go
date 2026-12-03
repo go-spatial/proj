@@ -253,3 +253,33 @@ func benchmarkTransform(b *testing.B, src, dst int) {
 func BenchmarkTransformLCC(b *testing.B)        { benchmarkTransform(b, 4326, 2229) }
 func BenchmarkTransformUTM(b *testing.B)        { benchmarkTransform(b, 4326, 32611) }
 func BenchmarkTransformDatumShift(b *testing.B) { benchmarkTransform(b, 4326, 26711) }
+
+func TestTransformerConcurrent(t *testing.T) {
+	src, _ := FromEPSG(4326)
+	dst, _ := FromEPSG(28992)
+	tr, _ := NewTransformer(src, dst)
+	want, wantY, _ := tr.TransformPoint(5.1, 52.1)
+	done := make(chan bool)
+	for g := 0; g < 8; g++ {
+		go func() {
+			xy := make([]float64, 200)
+			for k := 0; k < 50; k++ {
+				for i := 0; i < len(xy); i += 2 {
+					xy[i], xy[i+1] = 5.1, 52.1
+				}
+				_ = tr.Transform(xy)
+				for i := 0; i < len(xy); i += 2 {
+					if xy[i] != want || xy[i+1] != wantY {
+						t.Errorf("got %v %v", xy[i], xy[i+1])
+						done <- true
+						return
+					}
+				}
+			}
+			done <- true
+		}()
+	}
+	for g := 0; g < 8; g++ {
+		<-done
+	}
+}
