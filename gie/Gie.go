@@ -26,6 +26,8 @@ var supportedProjections = []string{
 	"airy",
 	"august",
 	"eqc",
+	"tmerc", "lcc", "omerc", "stere", "ups", "sterea", "laea", "somerc",
+	"poly", "cass", "eqdc", "cea",
 }
 
 // If the proj string has one of these keys, we won't execute the Command.
@@ -39,6 +41,9 @@ var unsupportedKeys = []string{
 // Command -- this acts as a way to shut off tests we don't like.
 var skippedTests = []string{
 	"ellipsoid.gie:64",
+	// expects a towgs84 datum shift as well as the projection; the gie
+	// runner only exercises the projection
+	"4D-API_cs2cs-style.gie:168",
 }
 
 // Gie is the top-level object for the Gie test runner

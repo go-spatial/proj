@@ -161,7 +161,7 @@ func (op *ConvertLPToXY) Fwd(lp CoordLP) (CoordXY, error) {
 		return CoordXY{}, err
 	}
 	if xy.X == math.MaxFloat64 || math.IsInf(xy.X, 0) || math.IsNaN(xy.X) || math.IsNaN(xy.Y) {
-		return CoordXY{}, merror.New(merror.CoordinateError)
+		return CoordXY{}, errCoordinate
 	}
 
 	return op.forwardFinalize(xy), nil
@@ -180,7 +180,7 @@ func (op *ConvertLPToXY) Inv(xy CoordXY) (CoordLP, error) {
 		return CoordLP{}, err
 	}
 	if lp.Lam == math.MaxFloat64 || math.IsInf(lp.Lam, 0) || math.IsNaN(lp.Lam) || math.IsNaN(lp.Phi) {
-		return CoordLP{}, merror.New(merror.CoordinateError)
+		return CoordLP{}, errCoordinate
 	}
 
 	return op.inverseFinalize(lp), nil
@@ -192,7 +192,7 @@ func (op *ConvertLPToXY) forwardPrepare(lp CoordLP) (CoordLP, error) {
 	sys := op.System
 
 	if math.MaxFloat64 == lp.Lam || math.IsNaN(lp.Lam) || math.IsNaN(lp.Phi) {
-		return lp, merror.New(merror.CoordinateError)
+		return lp, errCoordinate
 	}
 
 	/* Check validity of angular input coordinates */
@@ -206,7 +206,7 @@ func (op *ConvertLPToXY) forwardPrepare(lp CoordLP) (CoordLP, error) {
 			t = lp.Phi - support.PiOverTwo
 		}
 		if t > epsLat || lp.Lam > 10 || lp.Lam < -10 {
-			return lp, merror.New(merror.LatOrLonExceededLimit)
+			return lp, errLatOrLon
 		}
 
 		/* Clamp latitude to -90..90 degree range */
@@ -276,7 +276,7 @@ func (op *ConvertLPToXY) inversePrepare(coo CoordXY) (CoordXY, error) {
 
 	if coo.X == math.MaxFloat64 || math.IsNaN(coo.X) || math.IsNaN(coo.Y) ||
 		math.IsInf(coo.X, 0) || math.IsInf(coo.Y, 0) {
-		return coo, merror.New(merror.InvalidXOrY)
+		return coo, errInvalidXY
 	}
 
 	if !op.axisENU {
@@ -347,3 +347,12 @@ func (op *ConvertLPToXY) inverseFinalize(coo CoordLP) CoordLP {
 
 	return coo
 }
+
+// Errors returned for a single coordinate. They are package-level values,
+// so a coordinate that cannot be converted costs neither an allocation nor
+// a log line (merror.New logs).
+var (
+	errCoordinate error = merror.Error{Message: merror.CoordinateError}
+	errLatOrLon   error = merror.Error{Message: merror.LatOrLonExceededLimit}
+	errInvalidXY  error = merror.Error{Message: merror.InvalidXOrY}
+)

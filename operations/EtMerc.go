@@ -67,6 +67,12 @@ func NewUtm(system *core.System, desc *core.OperationDescription) (core.IAlgorit
 	if err != nil {
 		return nil, err
 	}
+	if approx, err := tmercWantsApprox(system); err != nil {
+		return nil, err
+	} else if approx {
+		/* utm on the Evenden/Snyder series, as asked by +approx */
+		return newTmercApprox(system), nil
+	}
 	return op, nil
 }
 
@@ -370,7 +376,7 @@ func (op *EtMerc) utmSetup(sys *core.System) error {
 			return merror.New(merror.InvalidUTMZone)
 		}
 	} else { /* nearest central meridian input */
-		zone = (int)(math.Floor((support.Adjlon(sys.Lam0) + support.Pi) * 30. / support.Pi))
+		zone = int(math.Round(math.Floor((support.Adjlon(sys.Lam0) + support.Pi) * 30. / support.Pi)))
 		if zone < 0 {
 			zone = 0
 		} else if zone >= 60 {
