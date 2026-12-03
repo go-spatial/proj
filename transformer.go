@@ -232,7 +232,11 @@ func (t *Transformer) TransformBounds(b Bounds, densify int) (Bounds, error) {
 	n := densify + 1 // segments per edge
 	minX, minY := math.Inf(1), math.Inf(1)
 	maxX, maxY := math.Inf(-1), math.Inf(-1)
-	min360, max360 := math.Inf(1), math.Inf(-1)
+	// For a geographic target the longitudes are followed round the ring
+	// and unwrapped, so that consecutive points never jump by more than
+	// half a turn. The unwrapped range tells a rectangle that crosses the
+	// antimeridian from one that spans most of the globe.
+	var prev, lo, hi float64
 	valid := 0
 	add := func(x, y float64) {
 		if t.src.geog && x > 180 {
@@ -242,23 +246,30 @@ func (t *Transformer) TransformBounds(b Bounds, densify int) (Bounds, error) {
 		if err != nil || math.IsNaN(ox) || math.IsNaN(oy) || math.IsInf(ox, 0) || math.IsInf(oy, 0) {
 			return
 		}
-		valid++
 		minX, maxX = math.Min(minX, ox), math.Max(maxX, ox)
 		minY, maxY = math.Min(minY, oy), math.Max(maxY, oy)
 		if t.dst.geog {
-			x360 := math.Mod(ox+360, 360)
-			min360, max360 = math.Min(min360, x360), math.Max(max360, x360)
+			u := ox
+			if valid > 0 {
+				u = prev + math.Remainder(ox-prev, 360)
+				lo, hi = math.Min(lo, u), math.Max(hi, u)
+			} else {
+				lo, hi = u, u
+			}
+			prev = u
+		}
+		valid++
+	}
+	edge := func(x0, y0, x1, y1 float64) {
+		for i := 0; i < n; i++ {
+			f := float64(i) / float64(n)
+			add(x0+f*(x1-x0), y0+f*(y1-y0))
 		}
 	}
-	for i := 0; i < n; i++ {
-		f := float64(i) / float64(n)
-		x := b.MinX + f*(b.MaxX-b.MinX)
-		y := b.MinY + f*(b.MaxY-b.MinY)
-		add(x, b.MinY)                 // bottom, left to right
-		add(b.MaxX, y)                 // right, bottom to top
-		add(b.MaxX-(x-b.MinX), b.MaxY) // top, right to left
-		add(b.MinX, b.MaxY-(y-b.MinY)) // left, top to bottom
-	}
+	edge(b.MinX, b.MinY, b.MaxX, b.MinY) // bottom, left to right
+	edge(b.MaxX, b.MinY, b.MaxX, b.MaxY) // right, bottom to top
+	edge(b.MaxX, b.MaxY, b.MinX, b.MaxY) // top, right to left
+	edge(b.MinX, b.MaxY, b.MinX, b.MinY) // left, top to bottom
 	if valid == 0 {
 		return Bounds{}, ErrNoValidPoints
 	}
@@ -266,9 +277,13 @@ func (t *Transformer) TransformBounds(b Bounds, densify int) (Bounds, error) {
 	if !t.dst.geog {
 		return out, nil
 	}
-	if max360-min360 < maxX-minX {
-		out.MinX = support.Adjlon(min360*support.DegToRad) * support.RadToDeg
-		out.MaxX = support.Adjlon(max360*support.DegToRad) * support.RadToDeg
+	switch {
+	case hi-lo >= 360:
+		out.MinX, out.MaxX = -180, 180
+	case hi-lo < maxX-minX:
+		// crosses the antimeridian: MinX is greater than MaxX
+		out.MinX = lo - 360*math.Floor((lo+180)/360)
+		out.MaxX = hi - 360*math.Ceil((hi-180)/360)
 	}
 	// poles inside the source rectangle
 	inv := t.Inverse()
