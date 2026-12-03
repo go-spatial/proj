@@ -96,6 +96,7 @@ func (t *Transformer) TransformBounds(b Bounds, densify int) (Bounds, error)
 func (t *Transformer) Inverse() *Transformer
 func (t *Transformer) Accuracy() Accuracy
 func (t *Transformer) Approximate() bool
+func (t *Transformer) OperationAt(x, y float64) (Operation, bool) // which datum operation a point uses
 ```
 
 Things to know:
@@ -106,16 +107,24 @@ Things to know:
   `EPSG:5513`, Krovak), which keep the directions PROJ gives them.
 * **Geographic coordinates are in degrees**, also for the few systems the
   authority defines in grads.
-* **Datum shifts** go through earth-centred coordinates using each side's
-  `+towgs84` (3 or 7 parameters), as classic PROJ did. Registry entries carry
-  the parameters of the Helmert transformation to WGS 84 that PROJ lists for
-  them. The WGS 84 and NAD83 datum families are treated as coincident.
-  Heights are not carried: points are taken at height 0.
-* **No grid shifts** (NADCON, NTv2, OSTN15 and the like). When PROJ's best
-  transformation would use one, or when a datum is not known in terms of WGS
-  84 at all, `Accuracy()` says so (`Approximate` is true and `Notes` say why).
-  A Helmert fallback is typically good to a few metres; with no datum shift at
-  all the error can be hundreds of metres.
+* **Datum shifts are chosen per point by area of use**, as PROJ's
+  `proj_trans` does without grids. Each registry datum carries PROJ's
+  grid-free operations to WGS 84 (null, 3 and 7 parameter Helmerts, each
+  with its area and accuracy), in PROJ's order, and pairs of datums with a
+  direct operation carry that list. For each point the operation whose area
+  holds it with the best accuracy wins (on a tie, the smaller area); outside
+  every area, the first one. The last operation used is tried first, so a
+  run of points costs one box test each, and a CRS with a single operation
+  costs nothing extra. An explicit `+towgs84` or WKT `TOWGS84` is used as
+  given; a WKT datum without one that the registry knows gets its list.
+  `OperationAt` says which operation a point uses, `Accuracy().Operations`
+  lists them all. Heights are not carried: points are taken at height 0.
+* **No grid shifts** (NADCON, NTv2, OSTN15, HARN and the like). The results
+  match `cs2cs` with no grid installed. When PROJ knows a grid-based
+  operation that it would use with the grid installed, or when a datum is
+  not known in terms of WGS 84 at all, `Accuracy()` says so (`Approximate` is
+  true and `Notes` say why). For NAD83 this means the null transformation in
+  the conterminous states, as PROJ without grids.
 * `TransformBounds` densifies the edges (21 points per edge by default), as
   PROJ's `proj_trans_bounds` does, and handles the antimeridian (`MinX >
   MaxX`) and poles.
@@ -123,7 +132,9 @@ Things to know:
 
 The CRS registry (`internal/registry`) is generated from the PROJ database by
 `go generate` in that directory (it needs PROJ's `projinfo` and `sqlite3`
-installed then, not at run time) and records the PROJ, EPSG and ESRI versions
+installed then, not at run time, and PROJ must see no grid file: point
+`PROJ_DATA` at a directory holding only `proj.db`; the generator refuses to
+run otherwise) and records the PROJ, EPSG and ESRI versions
 it came from; `EPSG-TERMS.md` gives the EPSG attribution. `COVERAGE.md` lists
 what is and is not covered, and how closely the results match PROJ.
 
