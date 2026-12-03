@@ -24,11 +24,24 @@ type coord struct {
 	a, b, c, d float64 // lam,phi or x,y
 }
 
-// represents a single invocation of the operation
+type checkKind int
+
+const (
+	checkExpect checkKind = iota
+	checkFailure
+	checkRoundtrip
+)
+
+// represents a single check of the operation against the input most
+// recently accepted
 type testcase struct {
-	inv    bool
-	accept coord
-	expect coord
+	kind         checkKind
+	inv          bool
+	accept       coord
+	expect       coord
+	tolerance    float64
+	count        int
+	roundtripTol float64
 }
 
 // Command holds a set of testcases
@@ -40,11 +53,11 @@ type Command struct {
 	tolerance       float64
 	testcases       []testcase
 	invFlag         bool
+	accept          coord
+	hasAccept       bool
 	completeFailure bool
 	File            string
 	Line            int
-	roundtripCount  int
-	roundtripDelta  float64
 }
 
 // NewCommand returns a new Command
@@ -96,89 +109,66 @@ func (c *Command) setDirection(s1 string) {
 	}
 }
 
+func parseCoord(s1, s2, s3, s4 string) coord {
+	vals := [4]float64{}
+	for i, s := range []string{s1, s2, s3, s4} {
+		v, err := strconv.ParseFloat(strings.Replace(s, "_", "", -1), 64)
+		if err != nil {
+			panic(err)
+		}
+		vals[i] = v
+	}
+	return coord{vals[0], vals[1], vals[2], vals[3]}
+}
+
 func (c *Command) setAccept(s1, s2, s3, s4 string) {
-	s1 = strings.Replace(s1, "_", "", -1)
-	s2 = strings.Replace(s2, "_", "", -1)
-	s3 = strings.Replace(s3, "_", "", -1)
-	s4 = strings.Replace(s4, "_", "", -1)
-	v1, err := strconv.ParseFloat(s1, 64)
-	if err != nil {
-		panic(err)
-	}
-	v2, err := strconv.ParseFloat(s2, 64)
-	if err != nil {
-		panic(err)
-	}
-	v3, err := strconv.ParseFloat(s3, 64)
-	if err != nil {
-		panic(err)
-	}
-	v4, err := strconv.ParseFloat(s4, 64)
-	if err != nil {
-		panic(err)
-	}
+	c.accept = parseCoord(s1, s2, s3, s4)
+	c.hasAccept = true
+}
 
-	tc := testcase{
-		accept: coord{v1, v2, v3, v4},
-		inv:    c.invFlag,
+// addCheck records a check against the most recently accepted input,
+// as gie does: every expect or roundtrip line is its own check.
+func (c *Command) addCheck(tc testcase) {
+	if !c.hasAccept {
+		return
 	}
-
+	tc.inv = c.invFlag
+	tc.accept = c.accept
+	tc.tolerance = c.tolerance
 	c.testcases = append(c.testcases, tc)
 }
 
 func (c *Command) setExpectFailure() {
-	n := len(c.testcases)
-	if n == 0 {
+	if !c.hasAccept {
 		c.completeFailure = true
-	} else {
-		tc := &c.testcases[n-1]
-		tc.expect = coord{math.MaxFloat64, math.MaxFloat64, math.MaxFloat64, math.MaxFloat64}
+		return
 	}
+	c.addCheck(testcase{kind: checkFailure})
 }
 
 func (c *Command) setExpect(s1, s2, s3, s4 string) {
-	s1 = strings.Replace(s1, "_", "", -1)
-	s2 = strings.Replace(s2, "_", "", -1)
-	s3 = strings.Replace(s3, "_", "", -1)
-	s4 = strings.Replace(s4, "_", "", -1)
-	v1, err := strconv.ParseFloat(s1, 64)
-	if err != nil {
-		panic(err)
-	}
-	v2, err := strconv.ParseFloat(s2, 64)
-	if err != nil {
-		panic(err)
-	}
-	v3, err := strconv.ParseFloat(s3, 64)
-	if err != nil {
-		panic(err)
-	}
-	v4, err := strconv.ParseFloat(s4, 64)
-	if err != nil {
-		panic(err)
-	}
-
-	tc := &c.testcases[len(c.testcases)-1]
-	tc.expect = coord{v1, v2, v3, v4}
+	c.addCheck(testcase{kind: checkExpect, expect: parseCoord(s1, s2, s3, s4)})
 }
 
+// setRoundtrip records a roundtrip check; with no tolerance given, the
+// tolerance in force is used, as in gie.
 func (c *Command) setRoundtrip(s1, s2, s3 string) {
 	count, err := strconv.Atoi(s1)
 	if err != nil {
 		panic(err)
 	}
-	v, err := strconv.ParseFloat(s2, 64)
-	if err != nil {
-		panic(err)
+	delta := c.tolerance
+	if s2 != "" {
+		v, err := strconv.ParseFloat(s2, 64)
+		if err != nil {
+			panic(err)
+		}
+		delta = v / unitsValue(s3)
 	}
-	delta := v / unitsValue(s3)
-
-	c.roundtripCount = count
-	c.roundtripDelta = delta
+	c.addCheck(testcase{kind: checkRoundtrip, count: count, roundtripTol: delta})
 }
 
 func (c *Command) setTolerance(s1, s2 string) {
-	//mlog.Printf("TOLERANCE: %s %s", s1, s2)
 	v, err := strconv.ParseFloat(s1, 64)
 	if err != nil {
 		panic(err)
@@ -226,36 +216,25 @@ func (c *Command) Execute() error {
 		}
 		return err
 	}
+	if c.completeFailure {
+		return fmt.Errorf("expected the operation to fail")
+	}
 
 	op := opx.(core.IConvertLPToXY)
 
 	for _, tc := range c.testcases {
-
-		if !tc.inv {
-
-			if c.roundtripCount == 0 {
-				_, _, err = c.executeForwardOnce(
-					tc.accept.a, tc.accept.b,
-					tc.expect.a, tc.expect.b,
-					op, c.tolerance)
+		switch tc.kind {
+		case checkFailure:
+			err = c.executeFailure(tc, op)
+		case checkExpect:
+			if tc.inv {
+				err = c.executeInverseOnce(tc, op)
 			} else {
-				err = c.executeRoundtrip(
-					tc.accept.a, tc.accept.b,
-					tc.expect.a, tc.expect.b,
-					op, c.roundtripDelta, c.roundtripCount)
+				err = c.executeForwardOnce(tc, op)
 			}
-		} else {
-			if c.roundtripCount == 0 {
-				_, _, err = c.executeInverseOnce(
-					tc.accept.a, tc.accept.b,
-					tc.expect.a, tc.expect.b,
-					op, c.roundtripDelta)
-			} else {
-				// roundtrips are always done from the Forward funcs
-				panic(9)
-			}
+		case checkRoundtrip:
+			err = c.executeRoundtrip(tc, op)
 		}
-
 		if err != nil {
 			return err
 		}
@@ -264,68 +243,110 @@ func (c *Command) Execute() error {
 	return nil
 }
 
-func (c *Command) executeForwardOnce(
-	in1, in2, out1, out2 float64,
-	op core.IConvertLPToXY,
-	tolerance float64) (float64, float64, error) {
+func isHuge(v float64) bool {
+	return v == math.MaxFloat64 || math.IsInf(v, 0) || math.IsNaN(v)
+}
 
-	input := &core.CoordLP{Lam: support.DDToR(in1), Phi: support.DDToR(in2)}
+// executeFailure passes when the operation reports an error, or returns
+// the HUGE_VAL marker, for the accepted input.
+func (c *Command) executeFailure(tc testcase, op core.IConvertLPToXY) error {
+	if tc.inv {
+		output, err := op.Inverse(&core.CoordXY{X: tc.accept.a, Y: tc.accept.b})
+		if err != nil || isHuge(output.Lam) {
+			return nil
+		}
+	} else {
+		input := &core.CoordLP{Lam: support.DDToR(tc.accept.a), Phi: support.DDToR(tc.accept.b)}
+		output, err := op.Forward(input)
+		if err != nil || isHuge(output.X) {
+			return nil
+		}
+	}
+	return fmt.Errorf("expected failure")
+}
+
+func (c *Command) executeForwardOnce(tc testcase, op core.IConvertLPToXY) error {
+	input := &core.CoordLP{Lam: support.DDToR(tc.accept.a), Phi: support.DDToR(tc.accept.b)}
 	output, err := op.Forward(input)
 	if err != nil {
-		return 0, 0, err
+		return err
 	}
 
-	x, y := output.X, output.Y
-	ok1 := check(out1, x, c.tolerance)
-	ok2 := check(out2, y, c.tolerance)
+	ok1 := check(tc.expect.a, output.X, tc.tolerance)
+	ok2 := check(tc.expect.b, output.Y, tc.tolerance)
 	if !ok1 || !ok2 {
-		return 0, 0, fmt.Errorf("delta failed")
+		return fmt.Errorf("delta failed")
 	}
-
-	return x, y, nil
+	return nil
 }
 
-func (c *Command) executeInverseOnce(
-	in1, in2, out1, out2 float64,
-	op core.IConvertLPToXY,
-	tolerance float64) (float64, float64, error) {
-
-	input := &core.CoordXY{X: in1, Y: in2}
-	output, err := op.Inverse(input)
+// executeInverseOnce compares angles, so the linear tolerance is turned
+// into degrees on the sphere of the ellipsoid's major axis, as gie does
+// for angular output.
+func (c *Command) executeInverseOnce(tc testcase, op core.IConvertLPToXY) error {
+	output, err := op.Inverse(&core.CoordXY{X: tc.accept.a, Y: tc.accept.b})
 	if err != nil {
-		return 0, 0, err
+		return err
 	}
 
+	a := op.GetSystem().Ellipsoid.A
 	lam, phi := support.RToDD(output.Lam), support.RToDD(output.Phi)
-	ok1 := check(out1, lam, c.tolerance)
-	ok2 := check(out2, phi, c.tolerance)
-	if !ok1 || !ok2 {
-		return 0, 0, fmt.Errorf("delta failed")
+	d := lpDist(a, tc.expect.a, tc.expect.b, lam, phi)
+	if d > tc.tolerance {
+		mlog.Printf("TEST FAILED: expected %f %f, got %f %f (%g m)",
+			tc.expect.a, tc.expect.b, lam, phi, d)
+		return fmt.Errorf("delta failed")
 	}
-
-	return lam, phi, nil
+	return nil
 }
 
-func (c *Command) executeRoundtrip(
-	in1, in2, out1, out2 float64,
-	op core.IConvertLPToXY,
-	tolerance float64,
-	count int) error {
+// lpDist is the distance in metres between two points given in degrees,
+// on a sphere of radius a (enough for the small distances checked here).
+func lpDist(a, lam1, phi1, lam2, phi2 float64) float64 {
+	dlam := support.DDToR(lam2-lam1) * math.Cos(support.DDToR(phi1))
+	dphi := support.DDToR(phi2 - phi1)
+	return a * math.Hypot(dlam, dphi)
+}
 
-	for i := 0; i < count; i++ {
-
-		x, y, err := c.executeForwardOnce(in1, in2, out1, out2, op, tolerance)
-		if err != nil {
-			return err
+// executeRoundtrip runs the forward and inverse operations count times
+// from the accepted input and checks how far the result has drifted.
+func (c *Command) executeRoundtrip(tc testcase, op core.IConvertLPToXY) error {
+	a := op.GetSystem().Ellipsoid.A
+	if tc.inv {
+		xy := core.CoordXY{X: tc.accept.a, Y: tc.accept.b}
+		for i := 0; i < tc.count; i++ {
+			lp, err := op.Inverse(&xy)
+			if err != nil {
+				return err
+			}
+			out, err := op.Forward(lp)
+			if err != nil {
+				return err
+			}
+			xy = *out
 		}
-		lam, phi, err := c.executeInverseOnce(x, y, in1, in1, op, tolerance)
-		if err != nil {
-			return err
+		if d := math.Hypot(xy.X-tc.accept.a, xy.Y-tc.accept.b); d > tc.roundtripTol {
+			return fmt.Errorf("roundtrip deviation %g m", d)
 		}
-
-		in1, in2 = lam, phi
+		return nil
 	}
 
+	lp := core.CoordLP{Lam: support.DDToR(tc.accept.a), Phi: support.DDToR(tc.accept.b)}
+	for i := 0; i < tc.count; i++ {
+		xy, err := op.Forward(&lp)
+		if err != nil {
+			return err
+		}
+		out, err := op.Inverse(xy)
+		if err != nil {
+			return err
+		}
+		lp = *out
+	}
+	d := lpDist(a, tc.accept.a, tc.accept.b, support.RToDD(lp.Lam), support.RToDD(lp.Phi))
+	if d > tc.roundtripTol {
+		return fmt.Errorf("roundtrip deviation %g m", d)
+	}
 	return nil
 }
 

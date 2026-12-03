@@ -202,12 +202,20 @@ func (p *Parser) doCommandRoundtrip(tokens []string) bool {
 	cmd := p.Commands[len(p.Commands)-1]
 	numTokens := len(tokens)
 
-	if numTokens == 1 {
-		cmd.setRoundtrip(tokens[0], "1.0", "*")
+	switch numTokens {
+	case 0:
+		cmd.setRoundtrip("100", "", "")
 		p.pop()
 		return true
-	}
-	if numTokens == 3 {
+	case 1:
+		cmd.setRoundtrip(tokens[0], "", "")
+		p.pop()
+		return true
+	case 2:
+		cmd.setRoundtrip(tokens[0], tokens[1], "*")
+		p.pop()
+		return true
+	case 3:
 		cmd.setRoundtrip(tokens[0], tokens[1], tokens[2])
 		p.pop()
 		return true
