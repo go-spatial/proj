@@ -54,14 +54,18 @@ var testcases = []testcase{
 		},
 	},
 	{
+		// EPSG:4087 uses the ellipsoidal equidistant cylindrical (EPSG
+		// method 1028), as current PROJ does; these values are
+		// from PROJ 9.9 cs2cs. The earlier values (5733772.09, ...) were
+		// the spherical formula applied to WGS 84 coordinates.
 		dest: proj.EPSG4087,
 		expectedA: []float64{
-			-14221.96, 5733772.09,
-			261848.16, 5438693.39,
-			1391089.10, 4664596.47,
+			-14221.96, 5708530.11,
+			261848.16, 5413681.91,
+			1391089.10, 4640838.76,
 		},
 		expectedB: []float64{
-			-8641240.37, 4322963.96,
+			-8641240.37, 4300058.58,
 		},
 	},
 }
