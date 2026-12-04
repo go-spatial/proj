@@ -25,6 +25,15 @@
 // path, unless -allow-grids is given. The network is always switched off
 // (PROJ_NETWORK=OFF).
 //
+// With -grids DIR (the directory of the proj-data grid files, holding
+// the same proj.db) it also asks projinfo, with PROJ_DATA set to DIR, for
+// the lists PROJ uses when every grid is installed, and records them
+// where they hold a grid-based operation: the grid_ops column of a CRS
+// and the grid_list column of a datum pair. Grid operations are written
+// as the explicit steps of PROJ's pipeline (see parseExplicit); those
+// with steps the library cannot carry out (vertical grids, deformation
+// models, tinshift, time-dependent Helmerts) are left out and flagged.
+//
 // No sqlite library is linked: the tools sqlite3 and projinfo must be on
 // the PATH (or given with -sqlite3 and -projinfo) when this runs, but not
 // when the library is used.
@@ -32,7 +41,7 @@
 // Usage:
 //
 //	PROJ_DATA=/path/to/dir-with-only-proj.db HOME=/path/to/empty \
-//	  go run ./internal/cmd/genregistry -o internal/registry
+//	  go run ./internal/cmd/genregistry -grids /opt/homebrew/share/proj -o internal/registry
 package main
 
 import (
@@ -63,10 +72,11 @@ func main() {
 		workers    = flag.Int("j", runtime.NumCPU(), "parallel projinfo calls")
 		limit      = flag.Int("limit", 0, "only process this many CRSs (debugging)")
 		allowGrids = flag.Bool("allow-grids", false, "run even if PROJ can see grid files")
+		gridDir    = flag.String("grids", "", "directory of PROJ's grid files (proj-data, with its proj.db): also record the operations PROJ uses with them")
 	)
 	flag.Parse()
 
-	g := &generator{sqlite: *sqlite, projinfo: *projinfo}
+	g := &generator{sqlite: *sqlite, projinfo: *projinfo, gridDir: *gridDir, methods: map[string]int{}}
 	if !*allowGrids {
 		if err := g.checkNoGrids(); err != nil {
 			log.Fatal(err)
@@ -80,6 +90,11 @@ func main() {
 		*db = p
 	}
 	g.db = *db
+	if g.gridDir != "" {
+		if err := sameFile(g.db, filepath.Join(g.gridDir, "proj.db")); err != nil {
+			log.Fatal(err)
+		}
+	}
 
 	meta, err := g.metadata()
 	if err != nil {
@@ -101,6 +116,9 @@ func main() {
 		if c.ops != nil {
 			c.list = strconv.Itoa(tbl.addList(c.ops, c.listFlags))
 		}
+		if c.gops != nil {
+			c.glist = strconv.Itoa(tbl.addList(c.gops, c.gListFlags))
+		}
 	}
 	pairs, err := g.datumPairs(crss)
 	if err != nil {
@@ -108,11 +126,20 @@ func main() {
 	}
 	g.resolvePairs(pairs, *workers)
 	for _, p := range pairs {
-		if p.ops == nil {
+		if p.ops == nil && p.gops == nil {
 			continue
 		}
-		tbl.pairs = append(tbl.pairs, strings.Join([]string{"D", p.a, p.b,
-			strconv.Itoa(tbl.addList(p.ops, p.flags))}, "\t"))
+		f, gl := "", ""
+		if p.ops != nil {
+			f = strconv.Itoa(tbl.addList(p.ops, p.flags))
+		}
+		if p.gops != nil {
+			gl = strconv.Itoa(tbl.addList(p.gops, p.gflags))
+		}
+		tbl.pairs = append(tbl.pairs, strings.Join([]string{"D", p.a, p.b, f, gl}, "\t"))
+	}
+	if len(g.methods) > 0 {
+		log.Printf("operations left out of the grid lists, by method: %v", g.methods)
 	}
 
 	if err := write(filepath.Join(*out, "registry.tsv.gz"), meta, crss); err != nil {
@@ -133,6 +160,61 @@ func main() {
 
 type generator struct {
 	db, sqlite, projinfo string
+	gridDir              string
+
+	mu      sync.Mutex
+	methods map[string]int // unsupported methods met in grid lists
+}
+
+// sameFile checks that the grid directory's proj.db is the database the
+// registry is built from.
+func sameFile(a, b string) error {
+	x, err := os.ReadFile(a)
+	if err != nil {
+		return err
+	}
+	y, err := os.ReadFile(b)
+	if err != nil {
+		return fmt.Errorf("grid directory: %v", err)
+	}
+	if !bytes.Equal(x, y) {
+		return fmt.Errorf("%s and %s differ: the grid directory must hold the same PROJ database", a, b)
+	}
+	return nil
+}
+
+// gridList returns PROJ's operations from src to dst with every grid of
+// the grid directory installed, when that list holds an operation that
+// reads a grid (else nil: the list is the grid-free one), and its flags.
+func (g *generator) gridList(src, dst string) ([]*op, string) {
+	if g.gridDir == "" {
+		return nil, ""
+	}
+	ops, err := g.gridOperations(src, dst)
+	if err != nil || len(ops) == 0 {
+		return nil, ""
+	}
+	withGrid := false
+	for _, o := range ops {
+		if len(o.grids) > 0 || (o.method != "" && gridMethods[o.method]) {
+			withGrid = true
+		}
+	}
+	if !withGrid {
+		return nil, ""
+	}
+	g.mu.Lock()
+	for _, o := range ops {
+		if !o.supported {
+			g.methods[o.method]++
+		}
+	}
+	g.mu.Unlock()
+	keep, flags := candidates(ops)
+	if keep == nil {
+		keep = []*op{}
+	}
+	return keep, flags
 }
 
 // crs is one row of the registry.
@@ -160,6 +242,10 @@ type crs struct {
 	ops       []*op  // grid-free operations to WGS 84, nil when unknown
 	listFlags string // flags of that list
 	list      string // its index in the operations table, "=" for WGS 84 itself
+
+	gops       []*op  // operations to WGS 84 with every grid installed, nil when the same
+	gListFlags string // flags of that list
+	glist      string // its index in the operations table
 }
 
 func (g *generator) findDB() (string, error) {
@@ -414,6 +500,7 @@ func (g *generator) resolveOps(c *crs, id string) string {
 	if all, err := g.operations(id, "EPSG:4326", "none"); err == nil && hasGridOp(all) {
 		flags += "g"
 	}
+	c.gops, c.gListFlags = g.gridList(id, "EPSG:4326")
 	c.ops = keep
 	if c.ops == nil {
 		c.ops = []*op{}
@@ -528,7 +615,7 @@ func write(path string, meta []string, list []*crs) error {
 	for _, m := range meta {
 		fmt.Fprintln(w, "# "+m)
 	}
-	fmt.Fprintln(w, "# auth\tcode\tkind\tdeprecated\tunit_deg\twest\tsouth\teast\tnorth\tflags\ttransform\tname\talias\tdatum\tdatum_alias\tdatum_key\tops\tproj")
+	fmt.Fprintln(w, "# auth\tcode\tkind\tdeprecated\tunit_deg\twest\tsouth\teast\tnorth\tflags\ttransform\tname\talias\tdatum\tdatum_alias\tdatum_key\tops\tgrid_ops\tproj")
 	num := func(v float64) string { return strconv.FormatFloat(v, 'g', -1, 64) }
 	for _, c := range list {
 		dep := "0"
@@ -545,7 +632,7 @@ func write(path string, meta []string, list []*crs) error {
 		}
 		fields := []string{c.auth, c.code, c.kind, dep, num(c.unitDeg),
 			area[0], area[1], area[2], area[3], c.flags, c.transform, clean(c.name),
-			clean(c.alias), clean(c.datum), clean(c.datumAlias), c.datumKey, c.list, proj}
+			clean(c.alias), clean(c.datum), clean(c.datumAlias), c.datumKey, c.list, c.glist, proj}
 		fmt.Fprintln(w, strings.Join(fields, "\t"))
 	}
 	if err := w.Flush(); err != nil {

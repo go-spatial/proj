@@ -11,8 +11,9 @@
 //
 // The tables are generated from the PROJ database by
 // internal/cmd/genregistry (run go generate in this directory with PROJ
-// installed, and no grid files visible to it; see that command) so that
-// they can be used without the PROJ database or any grid file. The
+// installed, no grid files visible to it, and PROJ_GRIDS naming the
+// directory of the proj-data grid files; see that command) so that they
+// can be used without the PROJ database or any grid file. The
 // version of the database they came from is reported by Metadata. The
 // EPSG data is used under the EPSG terms of use (see EPSG-TERMS.md in
 // the repository root).
@@ -36,6 +37,18 @@
 // direct operation (ED50 and ETRS89, NAD83 and NAD83(2011), ...), where
 // PROJ uses those operations instead of going through WGS 84.
 //
+// Entry.ToWGS84Grids and DatumPairGrids give the lists PROJ chooses from
+// with every grid file of proj-data installed, where they differ from the
+// grid-free ones: the same kinds of operations plus those that read
+// horizontal grids (hgridshift, gridshift, xyzgridshift), each recorded
+// as the explicit steps of PROJ's pipeline (Operation.Explicit) with the
+// grid files it needs (Operation.Grids). A user of the lists drops the
+// operations whose grids are missing, as PROJ does. Operations with
+// vertical grids, deformation models, triangulations or time-dependent
+// steps are left out and flagged (NotHelmert). Operations that PROJ
+// chains with another are named from their parts (Operation.Parts) when
+// they are concatenated operations of the database.
+//
 // The PROJ string of an entry carries, as +towgs84, the first candidate
 // when it is a single Helmert step, as PROJ itself writes it; the
 // candidates, not those terms, are what the transformation uses.
@@ -53,7 +66,7 @@ import (
 	"sync"
 )
 
-//go:generate go run ../cmd/genregistry -o .
+//go:generate go run ../cmd/genregistry "-grids=$PROJ_GRIDS" -o .
 
 //go:embed registry.tsv.gz
 var data []byte
@@ -75,7 +88,8 @@ type Flags uint8
 const (
 	// GridNeeded: PROJ knows a grid-based transformation to WGS 84 for
 	// this CRS, which it uses when the grid is installed; it is not in
-	// the candidate list.
+	// the grid-free list (ToWGS84) but in ToWGS84Grids when the
+	// operation is supported.
 	GridNeeded Flags = 1 << iota
 	// NotHelmert: PROJ lists a grid-free transformation to WGS 84 that is
 	// not made of Helmert steps (a geographic offset or a time-dependent
@@ -113,6 +127,9 @@ type Entry struct {
 	DatumKey string
 
 	opList int // index of the list to WGS 84; -1 none, -2 WGS 84 itself
+	// index of the list to WGS 84 with every grid installed; -1 when it
+	// is the grid-free list
+	gridList int
 }
 
 // ID returns "AUTH:CODE".
@@ -233,7 +250,7 @@ func (t *table) parse(gz []byte) error {
 			continue
 		}
 		f := strings.Split(s, "\t")
-		if len(f) != 18 {
+		if len(f) != 19 {
 			return fmt.Errorf("registry: line %d: %d fields", line, len(f))
 		}
 		e := &Entry{Auth: f[0], Code: f[1], Deprecated: f[3] == "1",
@@ -274,10 +291,18 @@ func (t *table) parse(gz []byte) error {
 			}
 			e.opList = i
 		}
-		if strings.HasPrefix(f[17], "!") {
-			e.Err = f[17][1:]
+		e.gridList = -1
+		if f[17] != "" {
+			i, err := strconv.Atoi(f[17])
+			if err != nil || i < 0 || i >= len(t.ot.lists) {
+				return fmt.Errorf("registry: line %d: grid operation list %q", line, f[17])
+			}
+			e.gridList = i
+		}
+		if strings.HasPrefix(f[18], "!") {
+			e.Err = f[18][1:]
 		} else {
-			e.Proj = f[17]
+			e.Proj = f[18]
 		}
 		t.entries = append(t.entries, e)
 		t.byID[e.ID()] = e

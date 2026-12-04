@@ -15,6 +15,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 )
@@ -31,8 +32,17 @@ type op struct {
 	ballpark   bool
 	geocentric bool     // the pipeline goes through earth-centred coordinates
 	steps      []string // encoded Helmert steps (see encodeHelmert)
-	supported  bool     // representable as Helmert steps
+	supported  bool     // representable by the library
 	grid       bool     // needs a grid (only seen with --grid-check none)
+	explicit   bool     // steps are the explicit sequence (see parsePipeline)
+	grids      []string // grid files the operation reads
+	method     string   // first method that made the operation unsupported
+	// parts and partsAcc: the names and summed accuracy (-1 unknown) of
+	// the steps of a concatenated operation of the database, which PROJ
+	// uses in place of its own name and accuracy when it chains the
+	// operation with another (createComputeMetadata flattens it).
+	parts    []string
+	partsAcc float64
 }
 
 // flags returns the flag letters of an O line.
@@ -52,6 +62,9 @@ func (o *op) flags() string {
 	}
 	if o.geocentric {
 		f.WriteByte('c')
+	}
+	if o.explicit {
+		f.WriteByte('e')
 	}
 	return f.String()
 }
@@ -78,13 +91,27 @@ func (o *op) line() string {
 	if o.hasBox {
 		box = [4]string{num(o.w), num(o.s), num(o.e), num(o.n)}
 	}
-	return strings.Join([]string{"O", o.code, clean(o.name), num(o.acc),
-		box[0], box[1], box[2], box[3], o.flags(), strings.Join(o.steps, ";")}, "\t")
+	f := []string{"O", o.code, clean(o.name), num(o.acc),
+		box[0], box[1], box[2], box[3], o.flags(), strings.Join(o.steps, ";")}
+	if len(o.parts) > 0 {
+		p := []string{num(o.partsAcc)}
+		for _, n := range o.parts {
+			p = append(p, clean(n))
+		}
+		f = append(f, strings.Join(p, "|"))
+	}
+	return strings.Join(f, "\t")
 }
 
 // projinfoEnv is the environment of every PROJ command: no network.
 func projinfoEnv() []string {
 	return append(os.Environ(), "PROJ_NETWORK=OFF")
+}
+
+// gridEnv is the environment of the PROJ commands that see the grids:
+// PROJ_DATA set to the grid directory, no network.
+func (g *generator) gridEnv() []string {
+	return append(os.Environ(), "PROJ_NETWORK=OFF", "PROJ_DATA="+g.gridDir, "PROJ_LIB="+g.gridDir)
 }
 
 // checkNoGrids refuses to run when PROJ can see grid files, since the
@@ -128,9 +155,29 @@ type projJSON struct {
 }
 
 type jsonID struct {
-	Authority string      `json:"authority"`
-	Code      json.Number `json:"code"`
+	Authority string   `json:"authority"`
+	Code      jsonCode `json:"code"`
 }
+
+// jsonCode is an authority code, a number for EPSG and a string for
+// PROJ's own operations (PROJ:NAD83_HARN_TO_NAD83_NSRS2007_CONUS).
+type jsonCode string
+
+func (c *jsonCode) UnmarshalJSON(b []byte) error {
+	var s string
+	if err := json.Unmarshal(b, &s); err == nil {
+		*c = jsonCode(s)
+		return nil
+	}
+	var n json.Number
+	if err := json.Unmarshal(b, &n); err != nil {
+		return err
+	}
+	*c = jsonCode(n.String())
+	return nil
+}
+
+func (c jsonCode) String() string { return string(c) }
 
 type jsonBBox struct {
 	S float64 `json:"south_latitude"`
@@ -148,9 +195,20 @@ type jsonUse struct {
 // operations in PROJ's order. With gridCheck "discard_missing" (and no
 // grids installed) that is the list proj_create_crs_to_crs works with.
 func (g *generator) operations(src, dst, gridCheck string) ([]*op, error) {
+	return g.operationsEnv(src, dst, gridCheck, projinfoEnv())
+}
+
+// gridOperations is operations with the grid directory visible to PROJ,
+// with discard_missing: the list PROJ works with when every grid of the
+// directory is installed.
+func (g *generator) gridOperations(src, dst string) ([]*op, error) {
+	return g.operationsEnv(src, dst, "discard_missing", g.gridEnv())
+}
+
+func (g *generator) operationsEnv(src, dst, gridCheck string, env []string) ([]*op, error) {
 	cmd := exec.Command(g.projinfo, "-s", src, "-t", dst, "-o", "PROJ,PROJJSON",
 		"--spatial-test", "intersects", "--grid-check", gridCheck, "--single-line")
-	cmd.Env = projinfoEnv()
+	cmd.Env = env
 	out, err := cmd.Output()
 	if err != nil {
 		return nil, err
@@ -214,6 +272,22 @@ func (o *op) parseJSON(s string) error {
 	if len(parts) == 1 && parts[0].ID != nil {
 		o.code = parts[0].ID.Authority + ":" + parts[0].ID.Code.String()
 	}
+	if j.Type == "ConcatenatedOperation" && j.ID != nil && len(parts) == len(j.Steps) && len(parts) > 1 {
+		// a concatenated operation of the database: PROJ reports it under
+		// its own name, code and accuracy
+		o.parts = names
+		o.partsAcc = 0
+		for _, p := range parts {
+			v, err := strconv.ParseFloat(p.Accuracy, 64)
+			if err != nil || o.partsAcc < 0 {
+				o.partsAcc = -1
+				continue
+			}
+			o.partsAcc += v
+		}
+		o.name = j.Name
+		o.code = j.ID.Authority + ":" + j.ID.Code.String()
+	}
 	if j.Accuracy != "" {
 		if v, err := strconv.ParseFloat(j.Accuracy, 64); err == nil {
 			o.acc = v
@@ -256,6 +330,13 @@ func (o *op) parsePipeline(p string) {
 	} else {
 		steps = []string{p}
 	}
+	for _, st := range steps {
+		name, _, _ := parseStep(st)
+		if gridMethods[name] {
+			o.parseExplicit(steps)
+			return
+		}
+	}
 	seenCart := false
 	for _, st := range steps {
 		var name string
@@ -296,6 +377,7 @@ func (o *op) parsePipeline(p string) {
 		default:
 			if notConversion[name] {
 				o.supported = false
+				o.method = name
 				return
 			}
 			// a projection: the inverse one of a projected source before
@@ -306,6 +388,208 @@ func (o *op) parsePipeline(p string) {
 			}
 		}
 	}
+}
+
+// gridMethods are the PROJ methods that read a grid.
+var gridMethods = map[string]bool{"hgridshift": true, "gridshift": true, "xyzgridshift": true,
+	"vgridshift": true, "deformation": true, "tinshift": true, "defmodel": true}
+
+// parseStep splits one pipeline step into its method, parameters and
+// direction.
+func parseStep(st string) (name string, params map[string]string, inv bool) {
+	params = map[string]string{}
+	for _, w := range strings.Fields(st) {
+		w = strings.TrimPrefix(w, "+")
+		k, v, _ := strings.Cut(w, "=")
+		switch k {
+		case "proj":
+			name = v
+		case "inv":
+			inv = true
+		default:
+			params[k] = v
+		}
+	}
+	return name, params, inv
+}
+
+// parseExplicit encodes a pipeline that reads a grid as the explicit
+// sequence of its datum steps, separated by ";":
+//
+//	P, Q           push, pop of the height (+v_3)
+//	C<ellps>       geodetic to geocentric (cart) on the ellipsoid
+//	E<ellps>       geocentric to geodetic (inverse cart)
+//	<helmert>      a Helmert step, as encodeHelmert writes it
+//	G<grids>       hgridshift with the grid list
+//	S<opts>|<grids>
+//	               gridshift; opts: z for +no_z_transform, q or l for
+//	               +interpolation=biquadratic or bilinear
+//	X<ref>|<multiplier>|<ellps>|<grids>
+//	               xyzgridshift; ref i (+grid_ref=input_crs) or o
+//	               (output_crs)
+//
+// A leading I marks an inverse grid step. <ellps> is the ellipsoid
+// parameters of the step joined by ","
+// (for example "ellps=GRS80"). Conversions of a projected source or
+// target, axis swaps and unit conversions are left out, as in
+// parsePipeline. Anything else makes the operation unsupported.
+func (o *op) parseExplicit(steps []string) {
+	o.explicit = true
+	o.steps = nil
+	seenDatum := false
+	unsupported := func(name string) {
+		o.supported = false
+		if o.method == "" {
+			o.method = name
+		}
+	}
+	for _, st := range steps {
+		name, params, inv := parseStep(st)
+		switch name {
+		case "axisswap", "unitconvert", "noop", "longlat", "latlong", "lonlat", "latlon":
+		case "push", "pop":
+			if len(params) != 1 || params["v_3"] != "" {
+				unsupported(name)
+				return
+			}
+			if _, ok := params["v_3"]; !ok {
+				unsupported(name)
+				return
+			}
+			if name == "push" {
+				o.steps = append(o.steps, "P")
+			} else {
+				o.steps = append(o.steps, "Q")
+			}
+		case "cart":
+			seenDatum = true
+			o.geocentric = true
+			var e []string
+			for _, k := range []string{"ellps", "a", "b", "rf", "f", "es", "e", "R"} {
+				if v, ok := params[k]; ok {
+					e = append(e, k+"="+v)
+				}
+			}
+			if len(e) == 0 || len(params) != len(e) {
+				unsupported(name)
+				return
+			}
+			if inv {
+				o.steps = append(o.steps, "E"+strings.Join(e, ","))
+			} else {
+				o.steps = append(o.steps, "C"+strings.Join(e, ","))
+			}
+		case "helmert", "molobadekas":
+			seenDatum = true
+			if name == "molobadekas" && (params["px"] == "" || params["py"] == "" || params["pz"] == "") {
+				unsupported(name)
+				return
+			}
+			h, ok := encodeHelmert(params, inv)
+			if !ok {
+				unsupported(name)
+				return
+			}
+			o.steps = append(o.steps, h)
+		case "hgridshift":
+			seenDatum = true
+			if len(params) != 1 || params["grids"] == "" {
+				unsupported(name) // time restricted variants
+				return
+			}
+			for _, gname := range strings.Split(params["grids"], ",") {
+				o.grids = append(o.grids, strings.TrimPrefix(gname, "@"))
+			}
+			if inv {
+				o.steps = append(o.steps, "IG"+params["grids"])
+			} else {
+				o.steps = append(o.steps, "G"+params["grids"])
+			}
+		case "gridshift":
+			seenDatum = true
+			opts := ""
+			for k, v := range params {
+				switch {
+				case k == "grids":
+				case k == "no_z_transform" && v == "":
+					opts += "z"
+				case k == "interpolation" && v == "biquadratic":
+					opts += "q"
+				case k == "interpolation" && v == "bilinear":
+					opts += "l"
+				default:
+					unsupported(name)
+					return
+				}
+			}
+			if params["grids"] == "" {
+				unsupported(name)
+				return
+			}
+			for _, gname := range strings.Split(params["grids"], ",") {
+				o.grids = append(o.grids, strings.TrimPrefix(gname, "@"))
+			}
+			tok := "S" + sortChars(opts) + "|" + params["grids"]
+			if inv {
+				tok = "I" + tok
+			}
+			o.steps = append(o.steps, tok)
+		case "xyzgridshift":
+			seenDatum = true
+			ref, mult := "i", "1"
+			var e []string
+			for k, v := range params {
+				switch k {
+				case "grids":
+				case "grid_ref":
+					switch v {
+					case "input_crs":
+					case "output_crs":
+						ref = "o"
+					default:
+						unsupported(name)
+						return
+					}
+				case "multiplier":
+					mult = v
+				case "ellps", "a", "b", "rf", "f", "es", "e", "R":
+					e = append(e, k+"="+v)
+				default:
+					unsupported(name)
+					return
+				}
+			}
+			if params["grids"] == "" || len(e) == 0 {
+				unsupported(name)
+				return
+			}
+			sort.Strings(e)
+			for _, gname := range strings.Split(params["grids"], ",") {
+				o.grids = append(o.grids, strings.TrimPrefix(gname, "@"))
+			}
+			tok := "X" + ref + "|" + mult + "|" + strings.Join(e, ",") + "|" + params["grids"]
+			if inv {
+				tok = "I" + tok
+			}
+			o.steps = append(o.steps, tok)
+		default:
+			if notConversion[name] || gridMethods[name] {
+				unsupported(name)
+				return
+			}
+			// a projection: inverse before any datum step, forward after
+			if inv == seenDatum {
+				unsupported(name)
+				return
+			}
+		}
+	}
+}
+
+func sortChars(s string) string {
+	b := []byte(s)
+	sort.Slice(b, func(i, j int) bool { return b[i] < b[j] })
+	return string(b)
 }
 
 // encodeHelmert writes a PROJ helmert step as "x,y,z" or

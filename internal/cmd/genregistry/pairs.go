@@ -28,6 +28,8 @@ type pair struct {
 	repA, repB string // geographic CRS IDs
 	ops        []*op
 	flags      string
+	gops       []*op // with every grid of the grid directory, nil when the same
+	gflags     string
 }
 
 const pairSQL = `
@@ -102,6 +104,7 @@ func (g *generator) resolvePairs(pairs []*pair, workers int) {
 		go func() {
 			defer wg.Done()
 			for p := range ch {
+				p.gops, p.gflags = g.gridList(p.repA, p.repB)
 				ops, err := g.operations(p.repA, p.repB, "discard_missing")
 				if err != nil || len(ops) == 0 {
 					continue
@@ -135,7 +138,7 @@ func writeOps(path string, meta []string, t *opTable) error {
 	}
 	fmt.Fprintln(w, "# O\tcode\tname\taccuracy\twest\tsouth\teast\tnorth\tflags\tsteps")
 	fmt.Fprintln(w, "# L\tflags\toperations")
-	fmt.Fprintln(w, "# D\tdatum_a\tdatum_b\tlist")
+	fmt.Fprintln(w, "# D\tdatum_a\tdatum_b\tlist\tgrid_list")
 	for _, o := range t.ops {
 		fmt.Fprintln(w, o.line())
 	}
