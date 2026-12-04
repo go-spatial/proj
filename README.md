@@ -52,7 +52,8 @@ There are three APIs: "the transformation API" (any CRS to any CRS), "the conver
 
 This API converts coordinates between any two coordinate reference systems
 (CRSs) of the EPSG and ESRI authorities, or any described by a PROJ string or
-WKT1. It is pure Go (no cgo, no PROJ installation, no data files at run time).
+WKT1. It is pure Go (no cgo, no PROJ installation, no data files at run time;
+PROJ's grid files are read when a `GridSource` is given).
 
 ```go
 	src, err := proj.Parse("EPSG:4326")  // or proj.FromEPSG(4326)
@@ -84,7 +85,23 @@ func FromProjString(s string) (*CRS, error)             // "+proj=utm +zone=33 +
 func FromWKT(s string) (*CRS, error)                    // WKT1, OGC or Esri flavour
 func Parse(s string) (*CRS, error)                      // any of the above, "EPSG:2229",
                                                         // "urn:ogc:def:crs:EPSG::2229", "2229"
-func NewTransformer(src, dst *CRS) (*Transformer, error)
+func NewTransformer(src, dst *CRS) (*Transformer, error) // grids of DefaultGridSource, none by default
+func NewTransformerWithGrids(src, dst *CRS, grids *GridSource) (*Transformer, error)
+```
+
+Grid files (optional):
+
+```go
+func NewGridSource(dirs ...string) *GridSource // looks grid files up by name in these directories
+func GridSourceFromEnv() *GridSource            // PROJ_DATA (or PROJ_LIB), only when called
+func SetDefaultGridSource(g *GridSource)        // what NewTransformer uses; nil (the default) is no grids
+func DefaultGridSource() *GridSource
+func (g *GridSource) Has(name string) bool
+```
+
+```go
+	proj.SetDefaultGridSource(proj.NewGridSource("/opt/homebrew/share/proj")) // proj-data
+	tr, _ := proj.NewTransformer(nad83, wgs84) // now uses the HPGN grids where they cover the point
 ```
 
 And the `Transformer`:
@@ -97,6 +114,7 @@ func (t *Transformer) Inverse() *Transformer
 func (t *Transformer) Accuracy() Accuracy
 func (t *Transformer) Approximate() bool
 func (t *Transformer) OperationAt(x, y float64) (Operation, bool) // which datum operation a point uses
+func (t *Transformer) Grids() *GridSource
 ```
 
 Things to know:
@@ -108,23 +126,35 @@ Things to know:
 * **Geographic coordinates are in degrees**, also for the few systems the
   authority defines in grads.
 * **Datum shifts are chosen per point by area of use**, as PROJ's
-  `proj_trans` does without grids. Each registry datum carries PROJ's
-  grid-free operations to WGS 84 (null, 3 and 7 parameter Helmerts, each
-  with its area and accuracy), in PROJ's order, and pairs of datums with a
-  direct operation carry that list. For each point the operation whose area
-  holds it with the best accuracy wins (on a tie, the smaller area); outside
-  every area, the first one. The last operation used is tried first, so a
+  `proj_trans` does. Each registry datum carries PROJ's grid-free
+  operations to WGS 84 (null, 3 and 7 parameter Helmerts, each with its
+  area and accuracy), in PROJ's order, and the list PROJ uses with every
+  proj-data grid installed; pairs of datums with a direct operation carry
+  both lists too. For each point the operation whose area holds it with the
+  best accuracy wins (on a tie, the smaller area); when a grid does not
+  cover the point the next best is tried, and after that the first
+  grid-free operation; outside every area, the first one. The last
+  operation used is tried first, so a
   run of points costs one box test each, and a CRS with a single operation
   costs nothing extra. An explicit `+towgs84` or WKT `TOWGS84` is used as
   given; a WKT datum without one that the registry knows gets its list.
   `OperationAt` says which operation a point uses, `Accuracy().Operations`
   lists them all. Heights are not carried: points are taken at height 0.
-* **No grid shifts** (NADCON, NTv2, OSTN15, HARN and the like). The results
-  match `cs2cs` with no grid installed. When PROJ knows a grid-based
-  operation that it would use with the grid installed, or when a datum is
-  not known in terms of WGS 84 at all, `Accuracy()` says so (`Approximate` is
-  true and `Notes` say why). For NAD83 this means the null transformation in
-  the conterminous states, as PROJ without grids.
+* **Horizontal grid shifts when a `GridSource` is given** (NADCON, NADCON5,
+  HPGN/HARN, NTv2 such as Canada's, OSTN15 and the other proj-data GeoTIFF
+  grids). With a `GridSource` the Transformer uses the operations PROJ
+  would use with the same grid files installed (those whose files are
+  missing are dropped, as PROJ drops them) and matches `cs2cs` run with
+  those grids. Without one (the default) no grid is read and the results
+  match `cs2cs` with no grid installed; for NAD83 this means the null
+  transformation in the conterminous states, as PROJ without grids. When
+  PROJ would use a grid that is missing, or when a datum is not known in
+  terms of WGS 84 at all, `Accuracy()` says so (`Approximate` is true and
+  `Notes` name the missing grid files). Grids are read lazily, once, by
+  name from the source's directories; nothing is fetched over the network,
+  and no environment variable is read unless `GridSourceFromEnv` is called.
+  Only PROJ's GeoTIFF grids are read (the format of proj-data); vertical
+  grids, deformation models and time-dependent operations are not used.
 * `TransformBounds` densifies the edges (21 points per edge by default), as
   PROJ's `proj_trans_bounds` does, and handles the antimeridian (`MinX >
   MaxX`) and poles.
@@ -134,12 +164,16 @@ The CRS registry (`internal/registry`) is generated from the PROJ database by
 `go generate` in that directory (it needs PROJ's `projinfo` and `sqlite3`
 installed then, not at run time, and PROJ must see no grid file: point
 `PROJ_DATA` at a directory holding only `proj.db`; the generator refuses to
-run otherwise) and records the PROJ, EPSG and ESRI versions
+run otherwise; `PROJ_GRIDS` names the proj-data directory whose grids give
+the lists with grids) and records the PROJ, EPSG and ESRI versions
 it came from; `EPSG-TERMS.md` gives the EPSG attribution. `COVERAGE.md` lists
 what is and is not covered, and how closely the results match PROJ.
 
 The tests compare against reference data written by PROJ's `cs2cs` (see
-`internal/cmd/genreference`); they do not need PROJ to run.
+`internal/cmd/genreference`); they do not need PROJ to run. The tests with
+grids read proj-data from `/opt/homebrew/share/proj` (or
+`PROJ_GRID_TEST_DIR`) and skip without it; `testdata/us_noaa_cnhpgn.tif`
+(NOAA, public domain) lets one run everywhere.
 
 ## The Conversion API
 

@@ -79,7 +79,9 @@ Honoured in both directions: `+x_0 +y_0 +k_0/+k +lon_0 +lat_0 +lat_1 +lat_2
 | Round trip through a projection | 1e-9 degrees | 4.9e-10 degrees |
 | Our inverse against PROJ's inverse | (reported) | 5.4e-11 degrees |
 | Datum shift by area of use against cs2cs without grids (8,322 points) | 1 mm | 0.76 mm |
-| PROJ's list of pivot operations between two non-WGS 84 datums (508 pairs) | (reported) | 483 identical |
+| PROJ's list of pivot operations between two non-WGS 84 datums (508 pairs) | (reported) | 484 identical |
+| Datum shift with the proj-data grids against cs2cs with the same grids (4,186 points) | 1 mm | 0.034 mm |
+| Grid readers (hgridshift, gridshift) against cct on the same file | 1e-11 degrees | within |
 | WKT1 (OGC and Esri) against the registry definition (1282) | 1 mm | 0.021 mm |
 
 The datum shift checks run cs2cs with authority codes and no grid file
@@ -103,6 +105,54 @@ The sub-millimetre OSGB36 differences come from the 7-parameter Helmert with
 a large scale and rotation, evaluated at height 0 as PROJ does; the rest are
 floating point.
 
+## Grid shifts (with a GridSource)
+
+With a `GridSource` over the proj-data directory (PROJ 9.9's proj-data,
+469 files), `TestReferenceGrids` compares against cs2cs run with
+`PROJ_DATA` pointing at the same directory (`testdata/gridref.tsv.gz`,
+`internal/cmd/genreference -grids`). Tolerance 1 mm; largest difference
+per family:
+
+| Family | Points (through a grid) | Largest difference |
+|---|---:|---|
+| NAD83 to WGS 84 (HPGN per state) | 160 (25) | 0.007 mm |
+| NAD83 / UTM 10N and California zone 3 to and from WGS 84 | 256 (159) | 0.005 mm |
+| NAD27 to NAD83 and to WGS 84 (NADCON conus, Alaska, NTv2 in Canada) | 304 (195) | 0.007 mm |
+| NAD27 / Texas South Central to and from WGS 84 | 128 (128) | 0.006 mm |
+| Old Hawaiian to NAD83 (NADCON Hawaii) | 36 (36) | 0.007 mm |
+| NAD83 and NAD83(HARN), both ways (HARN grids) | 202 (75) | 0.007 mm |
+| HARN to NSRS2007 and NSRS2011, NSRS2007 to 2011 (NADCON5) | 356 (114) | 0.007 mm |
+| NTv2 Canada (NAD27 and NAD83 to NAD83(CSRS), CSRS to WGS 84) | 480 (131) | 0.007 mm |
+| OSGB36 to WGS 84 and ETRS89, British National Grid (OSTN15) | 400 (400) | 0.034 mm |
+| DHDN, NZGD49, ED50, GDA94, Tokyo | 540 (182) | 0.007 mm |
+| Sweep: three points in the area of every grid-based operation of the registry (388 operations, 154 grid files) | 1,164 (1,103) | 0.0075 mm |
+| The NAD83 / UTM 10N (US survey feet) WKT of a real dataset, point 1786000 13755000 | 1 | exact to 1e-9 degrees, with and without grids |
+
+The OSGB36 figure is the 7-parameter Helmert of the projected path, as
+without grids; the grid steps themselves agree to floating point.
+
+Of the 1,166 non-deprecated registry entries for which PROJ knows a
+grid-based transformation to WGS 84, 1,035 have every operation PROJ
+would use available with proj-data, so they go from "approximate" to
+matching cs2cs with grids; 16 use their grids but keep a note because
+PROJ also lists an operation this package does not carry out (a
+deformation model or a time-dependent step); 115 need grids that
+proj-data does not distribute (JGD2000 and TM75 among them) and stay
+flagged. 156 datum pairs carry a list with grids.
+
+Grids are read from PROJ's GeoTIFF format (TIFF and BigTIFF, tiled or
+stripped, uncompressed, deflate or LZW, horizontal and floating point
+predictors, int16/32 and float32/64 samples, contiguous or separate
+planes, scale and offset, subgrids in several IFDs), which is the only
+format proj-data ships. Supported steps: `hgridshift` (with PROJ's
+iterative inverse), the generic `gridshift` (bilinear and biquadratic,
+with the NADCON5 nodata handling) and `xyzgridshift`. Benchmarks on an
+M-series laptop: an `hgridshift` operation costs about 25 ns per point
+geographic to geographic (two grids 40 ns, OSTN15 20 ns, a NADCON5
+`gridshift` pair 200 ns); WGS 84 to NAD83 / California zone 3 is 130 ns per
+point with grids against 61 ns without. No allocation per point; a grid
+file is read once, on first use.
+
 col_urban and labrd have inverses that are approximations in EPSG's formulas
 and in PROJ (they close to about 4e-9 degrees, 0.4 mm); for those two the
 round trip is held to PROJ's own closure and our inverse agrees with PROJ's.
@@ -113,15 +163,26 @@ directions, as PROJ does for two-dimensional input.
 
 ## Not covered
 
-* **Grid shifts** (NADCON, NTv2, OSTN15, HARN, geoid grids). The library
-  does what PROJ does with no grid installed: it chooses among the grid-free
-  operations. 1,150 non-deprecated registry entries have a grid-based
-  operation that PROJ would prefer when its grid is installed;
-  `Transformer.Accuracy()` reports it (`Approximate` and a note). Among them
-  is the NAD83 family: the per-state "NAD83 to WGS 84 (n)" operations are
-  derived from the HARN grids, so without grids PROJ uses the null
-  transformation for NAD83 in the conterminous states, and so does the
-  library.
+* **Grid shifts without a GridSource.** By default the library does what
+  PROJ does with no grid installed: it chooses among the grid-free
+  operations, and `Transformer.Accuracy()` names the grid files PROJ would
+  use (`Approximate` and a note). For the NAD83 family this means the null
+  transformation in the conterminous states, as PROJ without grids.
+* **Grid formats other than GeoTIFF**: NTv2 `.gsb`, NADCON `.las/.los`,
+  ctable2 and GTX are not read (proj-data has none of them). Vertical
+  grids, deformation models (`deformation`, `defmodel`), `tinshift`,
+  time-dependent Helmerts and grids of projected offsets (the S-JTSK/05
+  table) are not used: operations with them are left out of the lists and
+  `Accuracy()` notes it. Over all the lists with grids the generator left
+  out 204 operations: 81 `deformation`, 8 `defmodel`, 3 `tinshift`, 41
+  time-dependent Helmerts, 3 `xyzgridshift` (with parameters it does not
+  handle; not traced to a grid) and 68 that PROJ cannot write as a PROJ
+  string.
+* **Partial grid sets.** PROJ builds its list from the grids it finds;
+  the library stores the list with every proj-data grid and drops the
+  operations whose grids are missing. Where PROJ's choice between a direct
+  and a pivot route depends on which grids exist, a partial set can give
+  another list than PROJ's.
 * **Datums with no grid-free transformation to WGS 84** (for example
   Anguilla 1957): PROJ's ballpark (no shift) is used and `Accuracy()` says
   so. 1,612 non-deprecated entries are in this case.
