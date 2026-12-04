@@ -11,7 +11,10 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"sync"
 
+	"github.com/go-spatial/proj/core"
+	"github.com/go-spatial/proj/internal/grid"
 	"github.com/go-spatial/proj/internal/registry"
 	"github.com/go-spatial/proj/support"
 )
@@ -81,13 +84,34 @@ func (e ellps) same(o ellps) bool {
 	return math.Abs(e.a-o.a) <= 1e-6 && math.Abs(e.es-o.es) <= 5e-11
 }
 
+var ellpsCache sync.Map // string -> ellps
+
+// ellpsOf returns the ellipsoid of a registry step, given as PROJ
+// parameters joined by "," ("ellps=GRS80", "a=6378137,rf=298.257").
+func ellpsOf(params string) ellps {
+	if v, ok := ellpsCache.Load(params); ok {
+		return v.(ellps)
+	}
+	e := wgs84Ellps
+	def := "+proj=longlat +" + strings.ReplaceAll(params, ",", " +")
+	if ps, err := support.NewProjString(def); err == nil {
+		if sys, _, err := core.NewSystem(ps); err == nil {
+			e = ellps{sys.Ellipsoid.A, sys.Ellipsoid.Es}
+		}
+	}
+	ellpsCache.Store(params, e)
+	return e
+}
+
 // segment is a part of an operation: either earth-centred (geodetic to
-// geocentric on in, the steps, back to geodetic on out) or, when not
-// geocentric, geographic coordinates kept as they are.
+// geocentric on in, the steps, back to geodetic on out), or the explicit
+// steps of an operation that reads a grid, or, when neither, geographic
+// coordinates kept as they are.
 type segment struct {
 	geocentric bool
 	in, out    ellps
 	steps      []helmert
+	explicit   []xstep
 }
 
 func (s segment) inverse() segment {
@@ -95,7 +119,157 @@ func (s segment) inverse() segment {
 	for i := len(s.steps) - 1; i >= 0; i-- {
 		r.steps = append(r.steps, s.steps[i].inverse())
 	}
+	for i := len(s.explicit) - 1; i >= 0; i-- {
+		r.explicit = append(r.explicit, s.explicit[i].inverse())
+	}
 	return r
+}
+
+// xstep is one step of an operation that reads a grid, as in PROJ's
+// pipeline for it.
+type xstep struct {
+	kind registry.StepKind
+	e    ellps   // Cart, InvCart
+	h    helmert // Helmert
+	g    *gridStep
+	inv  bool
+}
+
+func (s xstep) inverse() xstep {
+	switch s.kind {
+	case registry.PushHeight:
+		s.kind = registry.PopHeight
+	case registry.PopHeight:
+		s.kind = registry.PushHeight
+	case registry.Cart:
+		s.kind = registry.InvCart
+	case registry.InvCart:
+		s.kind = registry.Cart
+	case registry.Helmert:
+		s.h = s.h.inverse()
+	default:
+		s.inv = !s.inv
+	}
+	return s
+}
+
+// gridStep is a grid step's files and parameters, opened on first use
+// and shared by the operation and its inverse.
+type gridStep struct {
+	kind     registry.StepKind
+	files    []*gridFile // nil entries: optional grids not found
+	optional []bool
+	noZ      bool
+	interp   string
+	outRef   bool
+	mult     float64
+	e        ellps // xyzgridshift
+
+	once  sync.Once
+	hsets []*grid.Set
+	gs    *grid.GridShift
+	xyz   *grid.XYZShift
+	err   error
+}
+
+func (g *gridStep) open() {
+	switch g.kind {
+	case registry.HGridShift:
+		for _, f := range g.files {
+			if f == nil {
+				continue
+			}
+			s, err := f.hgrid()
+			if err != nil {
+				g.err = err
+				return
+			}
+			g.hsets = append(g.hsets, s)
+		}
+	case registry.GridShift, registry.XYZGridShift:
+		var sets []*grid.GSet
+		for _, f := range g.files {
+			if f == nil {
+				continue
+			}
+			s, err := f.generic()
+			if err != nil {
+				g.err = err
+				return
+			}
+			sets = append(sets, s)
+		}
+		if g.kind == registry.GridShift {
+			g.gs, g.err = grid.NewGridShift(sets, g.noZ, g.interp)
+		} else {
+			e := g.e
+			g.xyz, g.err = grid.NewXYZShift(sets, g.outRef, g.mult, func(x, y, z float64) (float64, float64) {
+				lam, phi, _ := support.GeocentricToGeodetic(x, y, z, e.a, e.es)
+				return lam, phi
+			})
+		}
+	}
+}
+
+// applyExplicit runs explicit steps on geodetic coordinates (radians) at
+// height 0, keeping the height and the push/pop stack as PROJ's pipeline
+// does. ok is false when a grid step fails for the point.
+func applyExplicit(steps []xstep, lam, phi float64) (float64, float64, bool) {
+	var stack [8]float64
+	sp := 0
+	h := 0.0
+	var x, y, z float64
+	for i := range steps {
+		s := &steps[i]
+		switch s.kind {
+		case registry.PushHeight:
+			if sp < len(stack) {
+				stack[sp] = h
+			}
+			sp++
+		case registry.PopHeight:
+			if sp > 0 {
+				sp--
+				if sp < len(stack) {
+					h = stack[sp]
+				}
+			}
+		case registry.Cart:
+			x, y, z = support.GeodeticToGeocentric(lam, phi, h, s.e.a, s.e.es)
+		case registry.InvCart:
+			lam, phi, h = support.GeocentricToGeodetic(x, y, z, s.e.a, s.e.es)
+		case registry.Helmert:
+			x, y, z = s.h.apply(x, y, z)
+		default:
+			g := s.g
+			g.once.Do(g.open)
+			if g.err != nil {
+				return 0, 0, false
+			}
+			var ok bool
+			switch s.kind {
+			case registry.HGridShift:
+				if len(g.hsets) == 0 {
+					break // PROJ passes the point through when no grid opened
+				}
+				lam, phi, ok = grid.Apply(g.hsets, lam, phi, s.inv)
+				if !ok {
+					return 0, 0, false
+				}
+			case registry.GridShift:
+				lam, phi, h, ok = g.gs.Apply(lam, phi, h, s.inv)
+				if !ok {
+					return 0, 0, false
+				}
+			case registry.XYZGridShift:
+				x, y, z, ok = g.xyz.Apply(x, y, z, s.inv)
+				if !ok {
+					return 0, 0, false
+				}
+			}
+		}
+	}
+	return lam, phi, true
 }
 
 // candidate is one operation a Transformer may apply.
@@ -108,13 +282,50 @@ type candidate struct {
 	unknown    bool // area without a name
 	priority   bool
 	segs       []segment
-	nsteps     int // Helmert steps (for ordering)
+	nsteps     int      // Helmert steps (for ordering)
+	grids      []string // grid files read (none for a grid-free operation)
+	// parts, partsAcc: the steps of a concatenated operation of the
+	// database (see registry.Operation.Parts), used when it is chained
+	parts    []string
+	partsAcc float64
+}
+
+// chainName and chainAcc are the name and accuracy PROJ gives the
+// operation as a part of a chain.
+func (c *candidate) chainName() string {
+	if len(c.parts) > 0 {
+		return strings.Join(c.parts, " + ")
+	}
+	return c.name
+}
+
+func (c *candidate) chainAcc() float64 {
+	if len(c.parts) > 0 {
+		return c.partsAcc
+	}
+	return c.acc
+}
+
+// inverseName is PROJ's name of an inverted operation.
+func inverseName(n string) string {
+	if s, ok := strings.CutPrefix(n, "Inverse of "); ok {
+		return s
+	}
+	return "Inverse of " + n
 }
 
 // apply converts geodetic coordinates (radians) through the operation.
-func (c *candidate) apply(lam, phi float64) (float64, float64) {
+// ok is false when a grid does not cover the point.
+func (c *candidate) apply(lam, phi float64) (float64, float64, bool) {
 	for i := range c.segs {
 		s := &c.segs[i]
+		if s.explicit != nil {
+			var ok bool
+			if lam, phi, ok = applyExplicit(s.explicit, lam, phi); !ok {
+				return 0, 0, false
+			}
+			continue
+		}
 		if !s.geocentric {
 			continue
 		}
@@ -124,7 +335,7 @@ func (c *candidate) apply(lam, phi float64) (float64, float64) {
 		}
 		lam, phi, _ = support.GeocentricToGeodetic(x, y, z, s.out.a, s.out.es)
 	}
-	return lam, phi
+	return lam, phi, true
 }
 
 func (c candidate) inverse() candidate {
@@ -139,13 +350,19 @@ func (c candidate) inverse() candidate {
 	for i := len(c.segs) - 1; i >= 0; i-- {
 		r.segs = append(r.segs, c.segs[i].inverse())
 	}
+	if len(c.parts) > 0 {
+		r.parts = make([]string, len(c.parts))
+		for i, p := range c.parts {
+			r.parts[len(c.parts)-1-i] = inverseName(p)
+		}
+	}
 	return r
 }
 
 // identity reports whether the operation changes nothing.
 func (c *candidate) identity() bool {
 	for _, s := range c.segs {
-		if s.geocentric && (len(s.steps) > 0 || !s.in.same(s.out)) {
+		if s.explicit != nil || (s.geocentric && (len(s.steps) > 0 || !s.in.same(s.out))) {
 			return false
 		}
 	}
@@ -153,12 +370,45 @@ func (c *candidate) identity() bool {
 }
 
 // fromRegistry turns a registry operation from datum in to datum out
-// into a candidate.
-func fromRegistry(o *registry.Operation, in, out ellps) candidate {
+// into a candidate; the grid files of an operation that reads grids come
+// from gs.
+func fromRegistry(o *registry.Operation, in, out ellps, gs *GridSource) candidate {
 	c := candidate{name: o.Name, code: o.Code, acc: o.Accuracy, ballpark: o.Ballpark,
-		offshore: o.Offshore, unknown: o.UnknownArea, priority: o.Priority}
+		offshore: o.Offshore, unknown: o.UnknownArea, priority: o.Priority, grids: o.Grids,
+		parts: o.Parts, partsAcc: o.PartsAccuracy}
 	if o.HasArea {
 		c.area = geoBox{o.West, o.South, o.East, o.North, true}
+	}
+	if o.Explicit != nil {
+		s := segment{}
+		for _, st := range o.Explicit {
+			x := xstep{kind: st.Kind, inv: st.Inverse}
+			switch st.Kind {
+			case registry.Cart, registry.InvCart:
+				x.e = ellpsOf(st.Ellps)
+			case registry.Helmert:
+				x.h = newHelmert(st.Helmert)
+				c.nsteps++
+			case registry.HGridShift, registry.GridShift, registry.XYZGridShift:
+				g := &gridStep{kind: st.Kind, noZ: st.NoZ, interp: st.Interpolation,
+					outRef: st.OutputRef, mult: st.Multiplier}
+				if st.Kind == registry.XYZGridShift {
+					g.e = ellpsOf(st.Ellps)
+				}
+				for _, name := range st.Grids {
+					var f *gridFile
+					if gs != nil {
+						f = gs.file(name)
+					}
+					g.files = append(g.files, f)
+					g.optional = append(g.optional, strings.HasPrefix(name, "@"))
+				}
+				x.g = g
+			}
+			s.explicit = append(s.explicit, x)
+		}
+		c.segs = []segment{s}
+		return c
 	}
 	s := segment{geocentric: o.Geocentric, in: in, out: out}
 	for _, st := range o.Steps {
@@ -173,10 +423,11 @@ func fromRegistry(o *registry.Operation, in, out ellps) candidate {
 // that meet on the same ellipsoid (PROJ removes the inverse and forward
 // geocentric conversions between them from its pipeline).
 func concat(a, b candidate) candidate {
-	c := candidate{name: a.name + " + " + b.name, ballpark: a.ballpark && b.ballpark,
+	c := candidate{name: a.chainName() + " + " + b.chainName(), ballpark: a.ballpark && b.ballpark,
 		nsteps: a.nsteps + b.nsteps}
-	if a.acc >= 0 && b.acc >= 0 {
-		c.acc = a.acc + b.acc
+	c.grids = append(append([]string(nil), a.grids...), b.grids...)
+	if aa, ba := a.chainAcc(), b.chainAcc(); aa >= 0 && ba >= 0 {
+		c.acc = aa + ba
 	} else {
 		c.acc = -1
 	}
@@ -185,9 +436,11 @@ func concat(a, b candidate) candidate {
 	for _, s := range c.segs[1:] {
 		last := &merged[len(merged)-1]
 		switch {
+		case s.explicit != nil:
+			merged = append(merged, s)
 		case !s.geocentric:
 			// geographic identity: nothing to do
-		case !last.geocentric:
+		case !last.geocentric || last.explicit != nil:
 			merged = append(merged, s)
 		case last.out.same(s.in):
 			last.steps = append(append([]helmert(nil), last.steps...), s.steps...)
@@ -330,11 +583,12 @@ const (
 )
 
 type datumSide struct {
-	kind sideKind
-	list *registry.OpList
-	key  string
-	e    ellps
-	area geoBox
+	kind     sideKind
+	list     *registry.OpList
+	gridList *registry.OpList // with every grid installed, nil when the same
+	key      string
+	e        ellps
+	area     geoBox
 }
 
 func (c *CRS) side() datumSide {
@@ -349,12 +603,16 @@ func (c *CRS) side() datumSide {
 	case c.onWGS84:
 		d.kind = sideWGS84
 	case c.wgsOps != nil && len(c.wgsOps.Ops) == 0:
-		// every candidate was left out
+		// every grid-free candidate was left out
+		d.gridList = c.wgsGridOps
 	case c.wgsOps != nil:
 		d.kind = sideList
 		d.list = c.wgsOps
+		d.gridList = c.wgsGridOps
 	case c.datum.kind == datumHelmert:
 		d.kind = sideExplicit
+	default:
+		d.gridList = c.wgsGridOps
 	}
 	return d
 }
@@ -378,12 +636,61 @@ func (c *CRS) explicitOp() candidate {
 
 // listOps returns the candidates of a registry list, from datum in to
 // datum out.
-func listOps(l *registry.OpList, in, out ellps) []candidate {
+func listOps(l *registry.OpList, in, out ellps, gs *GridSource) []candidate {
 	var r []candidate
 	for _, o := range l.Ops {
-		r = append(r, fromRegistry(o, in, out))
+		r = append(r, fromRegistry(o, in, out, gs))
 	}
 	return r
+}
+
+// gridUse chooses between the lists PROJ uses without grids and with
+// every grid installed, for the grids a GridSource has, and records what
+// was missing.
+type gridUse struct {
+	gs          *GridSource
+	used        bool            // a list with grid operations was used
+	missing     map[string]bool // grid files PROJ would read that are not found
+	unsupported bool            // PROJ lists a grid operation this package cannot apply
+}
+
+// choose returns the list to use: with grids, the grid list without the
+// operations whose grids are missing (PROJ drops those), when at least one
+// grid operation remains; else the grid-free list (nil when there is
+// none).
+func (u *gridUse) choose(free, withGrids *registry.OpList) *registry.OpList {
+	if withGrids == nil {
+		return free
+	}
+	if withGrids.Flags&registry.NotHelmert != 0 {
+		u.unsupported = true
+	}
+	var keep []*registry.Operation
+	gridOps := 0
+	for _, o := range withGrids.Ops {
+		ok := true
+		for _, g := range o.Grids {
+			if !u.gs.Has(g) {
+				ok = false
+				if u.missing == nil {
+					u.missing = map[string]bool{}
+				}
+				u.missing[g] = true
+			}
+		}
+		if !ok {
+			continue
+		}
+		keep = append(keep, o)
+		if len(o.Grids) > 0 {
+			gridOps++
+		}
+	}
+	if gridOps == 0 {
+		return free
+	}
+	u.used = true
+	return &registry.OpList{Ops: keep, Flags: withGrids.Flags}
 }
 
 func invertAll(l []candidate) []candidate {
@@ -397,10 +704,30 @@ func invertAll(l []candidate) []candidate {
 // operations returns the candidates from src to dst, in PROJ's order,
 // and whether a datum transformation is involved at all. It returns
 // ok false when either datum is unknown.
-func operations(src, dst *CRS) (cands []candidate, ok bool) {
+func operations(src, dst *CRS, u *gridUse) (cands []candidate, ok bool) {
 	s, d := src.side(), dst.side()
+	// a datum known to WGS 84 only through grids: with them, its side
+	// becomes a list
+	for _, x := range []*datumSide{&s, &d} {
+		if x.kind == sideUnknown && x.gridList != nil {
+			if l := u.choose(nil, x.gridList); l != nil {
+				x.kind, x.list, x.gridList = sideList, l, nil
+			}
+		}
+	}
 	switch {
 	case s.kind == sideUnknown || d.kind == sideUnknown:
+		// two datums linked directly only by grid-based operations
+		if s.key != "" && d.key != "" && s.key != d.key {
+			if gl, rev, ok := registry.DatumPairGrids(s.key, d.key); ok {
+				if l := u.choose(nil, gl); l != nil {
+					if rev {
+						return invertAll(listOps(l, d.e, s.e, u.gs)), true
+					}
+					return listOps(l, s.e, d.e, u.gs), true
+				}
+			}
+		}
 		return nil, false
 	case s.kind == sideExplicit && d.kind == sideExplicit:
 		if src.datum.sameAs(&dst.datum) {
@@ -418,14 +745,14 @@ func operations(src, dst *CRS) (cands []candidate, ok bool) {
 	switch s.kind {
 	case sideWGS84:
 	case sideList:
-		a = listOps(s.list, s.e, wgs84Ellps)
+		a = listOps(u.choose(s.list, s.gridList), s.e, wgs84Ellps, u.gs)
 	case sideExplicit:
 		a = []candidate{src.explicitOp()}
 	}
 	switch d.kind {
 	case sideWGS84:
 	case sideList:
-		b = listOps(d.list, d.e, wgs84Ellps)
+		b = listOps(u.choose(d.list, d.gridList), d.e, wgs84Ellps, u.gs)
 	case sideExplicit:
 		b = []candidate{dst.explicitOp()}
 	}
@@ -435,11 +762,21 @@ func operations(src, dst *CRS) (cands []candidate, ok bool) {
 	case a == nil:
 		return invertAll(b), true
 	case s.kind == sideList && d.kind == sideList:
-		if l, rev, ok := registry.DatumPair(s.key, d.key); ok {
+		fl, rev, fok := registry.DatumPair(s.key, d.key)
+		gl, grev, gok := registry.DatumPairGrids(s.key, d.key)
+		if !fok {
+			fl = nil
+		}
+		if !gok {
+			gl = nil
+		} else {
+			rev = grev
+		}
+		if l := u.choose(fl, gl); l != nil {
 			if rev {
-				return invertAll(listOps(l, d.e, s.e)), true
+				return invertAll(listOps(l, d.e, s.e, u.gs)), true
 			}
-			return listOps(l, s.e, d.e), true
+			return listOps(l, s.e, d.e, u.gs), true
 		}
 		return pivot(a, b, s.area, d.area), true
 	case len(a) == 1:
@@ -630,8 +967,9 @@ func prepare(cands []candidate, src, dst *CRS) []prepared {
 // priority operation; never an offshore one in place of another. With no
 // operation holding the point, the first one (all need no grid).
 type chooser struct {
-	ops     []prepared
-	lonAxis int // coordinate normalised as longitude (geographic source), or -1
+	ops      []prepared
+	lonAxis  int // coordinate normalised as longitude (geographic source), or -1
+	fallback int // the first operation that reads no grid, or -1
 }
 
 func normalizeLongitude(x float64) float64 {
@@ -678,12 +1016,17 @@ func (ch *chooser) better(j, i int, bestAcc float64) bool {
 		!a.c.offshore
 }
 
-// full runs PROJ's selection over every operation.
-func (ch *chooser) full(x, y float64) int {
+// full runs PROJ's selection over every operation: -1 when no area holds
+// the point.
+func (ch *chooser) full(x, y float64) int { return ch.best(x, y, -1, -1) }
+
+// best is pj_get_suggested_operation with up to two operations excluded
+// (those that failed for the point).
+func (ch *chooser) best(x, y float64, ex0, ex1 int) int {
 	best := -1
 	bestAcc := math.MaxFloat64
 	for i := range ch.ops {
-		if !ch.holds(i, x, y) {
+		if i == ex0 || i == ex1 || !ch.holds(i, x, y) {
 			continue
 		}
 		if best < 0 || ch.better(i, best, bestAcc) {
@@ -691,10 +1034,52 @@ func (ch *chooser) full(x, y float64) int {
 			bestAcc = ch.ops[i].c.acc
 		}
 	}
-	if best < 0 {
-		return 0
-	}
 	return best
+}
+
+// setFallback finds the operation proj_trans falls back to when no
+// operation's area holds a point or every choice failed: the first one
+// that needs no grid.
+func (ch *chooser) setFallback() {
+	ch.fallback = -1
+	for i := range ch.ops {
+		if len(ch.ops[i].c.grids) == 0 {
+			ch.fallback = i
+			return
+		}
+	}
+}
+
+// run applies to (lam, phi) the operation PROJ's proj_trans applies to the
+// source point (x, y): the suggested one; when it fails (outside its
+// grids), the next suggestion, at most three in all; then the fallback.
+// It returns the result, the operation used and ok false when none
+// worked.
+func (ch *chooser) run(x, y, lam, phi float64, last *int32) (float64, float64, int, bool) {
+	i := ch.pick(x, y, last)
+	if i >= 0 {
+		if l, p, ok := ch.ops[i].c.apply(lam, phi); ok {
+			return l, p, i, true
+		}
+		ex := [2]int{i, -1}
+		for r := 1; r <= 2; r++ {
+			j := ch.best(x, y, ex[0], ex[1])
+			if j < 0 {
+				break
+			}
+			if l, p, ok := ch.ops[j].c.apply(lam, phi); ok {
+				return l, p, j, true
+			}
+			if r < 2 {
+				ex[r] = j
+			}
+		}
+	}
+	if ch.fallback >= 0 {
+		l, p, ok := ch.ops[ch.fallback].c.apply(lam, phi)
+		return l, p, ch.fallback, ok
+	}
+	return 0, 0, -1, false
 }
 
 // setRivals records, for each operation i, the operations that could
@@ -742,7 +1127,9 @@ func (ch *chooser) pick(x, y float64, last *int32) int {
 		}
 	}
 	i = ch.full(x, y)
-	*last = int32(i)
+	if i >= 0 {
+		*last = int32(i)
+	}
 	return i
 }
 
@@ -761,6 +1148,9 @@ func (ch *chooser) plainLon(x, y float64) bool {
 // description of a candidate for Accuracy and OperationAt
 func (c *candidate) info() Operation {
 	o := Operation{Name: c.name, Code: c.code, Accuracy: c.acc, Ballpark: c.ballpark}
+	if len(c.grids) > 0 {
+		o.Grids = append([]string(nil), c.grids...)
+	}
 	if c.area.ok {
 		o.Area = Bounds{c.area.w, c.area.s, c.area.e, c.area.n}
 		o.HasArea = true

@@ -48,6 +48,10 @@ type CRS struct {
 	datumKey string           // "EPSG:6269", or ""
 	wgsOps   *registry.OpList // candidates to WGS 84, nil when none known
 	onWGS84  bool             // the datum is WGS 84
+	// candidates to WGS 84 with every grid of the PROJ data installed,
+	// nil when the same as wgsOps
+	wgsGridOps *registry.OpList
+	gridLabel  string // set when PROJ knows a grid-based operation to WGS 84
 
 	// geographic axis order (see setGeogAxis)
 	axisIndex [2]int
@@ -116,8 +120,12 @@ func (c *CRS) setDatumFrom(e *registry.Entry, label string) {
 			c.wgsOps = l
 		}
 	}
+	if l, ok := e.ToWGS84Grids(); ok {
+		c.wgsGridOps = l
+	}
 	if e.Flags&registry.GridNeeded != 0 {
-		c.notes = append(c.notes, label+": PROJ knows a grid-based transformation to WGS 84, used when its grid is installed; only the grid-free candidates are used here")
+		// the note depends on the grids a Transformer has (gridNotes)
+		c.gridLabel = label
 	}
 	if e.Flags&registry.NotHelmert != 0 {
 		c.notes = append(c.notes, label+": a grid-free transformation to WGS 84 that is not made of Helmert steps is left out of the candidates")

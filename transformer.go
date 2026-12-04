@@ -9,7 +9,10 @@ package proj
 
 import (
 	"errors"
+	"fmt"
 	"math"
+	"sort"
+	"strings"
 	"sync/atomic"
 
 	"github.com/go-spatial/proj/core"
@@ -23,16 +26,18 @@ import (
 // transformation, then the forward projection of the target.
 //
 // The datum transformation is chosen per point the way PROJ's
-// proj_create_crs_to_crs and proj_trans choose it when no grid is
-// installed: the Transformer holds every candidate operation PROJ would
-// consider (null transformations, 3 and 7 parameter Helmert
-// transformations and their combinations through WGS 84, from the
+// proj_create_crs_to_crs and proj_trans choose it: the Transformer holds
+// every candidate operation PROJ would consider (null transformations, 3
+// and 7 parameter Helmert transformations, grid shifts when a GridSource
+// provides their grids, and their combinations through WGS 84, from the
 // embedded registry), and for each point it applies the one with the best
 // accuracy among those whose area of use holds the point (see
-// OperationAt). An explicit +towgs84 in a PROJ string, or a TOWGS84 in
-// WKT, is used as the only operation for that side. No grid shift is
-// ever applied; Accuracy reports when PROJ would use one if its grid were
-// installed.
+// OperationAt). When a grid does not cover the point, the next best is
+// tried, as proj_trans does. An explicit +towgs84 in a PROJ string, or a
+// TOWGS84 in WKT, is used as the only operation for that side. Without a
+// GridSource no grid shift is applied (as PROJ with no grid installed);
+// Accuracy reports when PROJ would use one and which grid files it would
+// read.
 //
 // Heights are not carried: input points are taken at height 0 on the
 // source ellipsoid, as cs2cs does with two-dimensional input.
@@ -41,9 +46,11 @@ import (
 // and takes no locks.
 type Transformer struct {
 	src, dst *CRS
+	grids    *GridSource
 	ops      []candidate
 	ch       chooser
 	identity bool         // the one operation changes nothing
+	gridNote []string     // see gridNotes
 	last     atomic.Int32 // operation used last, tested first
 	acc      Accuracy
 }
@@ -87,6 +94,9 @@ type Operation struct {
 	HasArea bool
 	// Ballpark: no known transformation; coordinates are kept as they are.
 	Ballpark bool
+	// Grids lists the grid files the operation reads (none for a
+	// grid-free operation).
+	Grids []string
 }
 
 // Errors returned by Transform for individual points.
@@ -95,15 +105,29 @@ var (
 	ErrOddLength = errors.New("proj: coordinate slice length must be even")
 	// ErrLatitude: a latitude beyond the poles.
 	ErrLatitude = errors.New("proj: latitude out of range")
+	// ErrNoOperation: no candidate operation could transform the point
+	// (it is outside the grids of every operation and no grid-free
+	// operation is available).
+	ErrNoOperation = errors.New("proj: no operation could transform the point")
 )
 
-// NewTransformer returns a Transformer from src to dst.
+// NewTransformer returns a Transformer from src to dst that uses the
+// grids of DefaultGridSource (none unless SetDefaultGridSource was
+// called).
 func NewTransformer(src, dst *CRS) (*Transformer, error) {
+	return NewTransformerWithGrids(src, dst, DefaultGridSource())
+}
+
+// NewTransformerWithGrids returns a Transformer from src to dst that uses
+// the grid files grids provides; with nil it uses no grid.
+func NewTransformerWithGrids(src, dst *CRS, grids *GridSource) (*Transformer, error) {
 	if src == nil || dst == nil {
 		return nil, errors.New("proj: nil CRS")
 	}
-	t := &Transformer{src: src, dst: dst}
-	cands, known := operations(src, dst)
+	t := &Transformer{src: src, dst: dst, grids: grids}
+	u := &gridUse{gs: grids}
+	cands, known := operations(src, dst, u)
+	t.gridNotes(u)
 	if !known {
 		sd, dd := &src.datum, &dst.datum
 		if src.side().kind == sideUnknown && dst.side().kind == sideUnknown {
@@ -144,6 +168,7 @@ func NewTransformer(src, dst *CRS) (*Transformer, error) {
 	if len(cands) > 1 {
 		t.ch.ops = prepare(t.ops, src, dst)
 		t.ch.setRivals()
+		t.ch.setFallback()
 		if len(t.ch.ops) == 0 {
 			// no area could be expressed: PROJ falls back to the first
 			t.ops = t.ops[:1]
@@ -172,12 +197,50 @@ func NewTransformer(src, dst *CRS) (*Transformer, error) {
 	return t, nil
 }
 
-// addNotes carries the notes of both systems into Accuracy.
+// addNotes carries the notes of both systems, and the grid notes, into
+// Accuracy.
 func (t *Transformer) addNotes() {
 	for _, c := range []*CRS{t.src, t.dst} {
 		if len(c.notes) > 0 && c.side().kind != sideWGS84 {
 			t.acc.Approximate = true
 			t.acc.Notes = append(t.acc.Notes, c.notes...)
+		}
+	}
+	if len(t.gridNote) > 0 {
+		t.acc.Approximate = true
+		t.acc.Notes = append(t.acc.Notes, t.gridNote...)
+	}
+}
+
+// gridNotes writes what the grids available leave out: grid files PROJ
+// would read that are missing, grid operations this package does not
+// implement, and (for a CRS whose grid operations the registry does not
+// hold) that PROJ knows one.
+func (t *Transformer) gridNotes(u *gridUse) {
+	if len(u.missing) > 0 {
+		var names []string
+		for n := range u.missing {
+			names = append(names, n)
+		}
+		sort.Strings(names)
+		list := strings.Join(names, ", ")
+		if len(names) > 8 {
+			list = strings.Join(names[:8], ", ") + fmt.Sprintf(" and %d more", len(names)-8)
+		}
+		where := "not found in the grid source"
+		if u.gs == nil {
+			where = "no grid source given"
+		}
+		t.gridNote = append(t.gridNote, "PROJ would use a grid-based transformation where these grid files cover the point: "+list+" ("+where+")")
+	}
+	if u.unsupported {
+		t.gridNote = append(t.gridNote, "PROJ lists a grid-based transformation this package does not implement (a deformation model, a triangulation or a time-dependent grid); it is left out")
+	}
+	if !u.used && len(u.missing) == 0 {
+		for _, c := range []*CRS{t.src, t.dst} {
+			if c.gridLabel != "" && c.wgsGridOps == nil {
+				t.gridNote = append(t.gridNote, c.gridLabel+": PROJ knows a grid-based transformation to WGS 84, used when its grid is installed; only the grid-free candidates are used here")
+			}
 		}
 	}
 }
@@ -206,11 +269,15 @@ func (t *Transformer) Accuracy() Accuracy {
 // Approximate is Accuracy().Approximate.
 func (t *Transformer) Approximate() bool { return t.acc.Approximate }
 
-// Inverse returns the Transformer in the other direction.
+// Inverse returns the Transformer in the other direction, with the same
+// grids.
 func (t *Transformer) Inverse() *Transformer {
-	inv, _ := NewTransformer(t.dst, t.src)
+	inv, _ := NewTransformerWithGrids(t.dst, t.src, t.grids)
 	return inv
 }
+
+// Grids returns the GridSource the Transformer uses, or nil.
+func (t *Transformer) Grids() *GridSource { return t.grids }
 
 // Transform converts the points in xy in place. xy holds x0, y0, x1, y1,
 // ...: longitude and latitude in degrees for geographic systems, easting
@@ -253,9 +320,15 @@ func (t *Transformer) point(x, y float64, last *int32) (float64, float64, error)
 	switch {
 	case t.identity:
 	case len(t.ops) == 1:
-		lam, phi = t.ops[0].apply(lam, phi)
+		var ok bool
+		if lam, phi, ok = t.ops[0].apply(lam, phi); !ok {
+			return 0, 0, ErrNoOperation
+		}
 	case len(t.ops) > 1:
-		lam, phi = t.ch.ops[t.ch.pick(x, y, last)].c.apply(lam, phi)
+		var ok bool
+		if lam, phi, _, ok = t.ch.run(x, y, lam, phi, last); !ok {
+			return 0, 0, ErrNoOperation
+		}
 	}
 	return t.dst.fromGeodetic(lam, phi)
 }
@@ -270,7 +343,14 @@ func (t *Transformer) OperationAt(x, y float64) (op Operation, ok bool) {
 	case len(t.ops) == 1:
 		return t.ops[0].info(), true
 	case len(t.ops) > 1:
-		return t.ch.ops[t.ch.full(x, y)].c.info(), true
+		lam, phi, err := t.src.toGeodetic(x, y)
+		if err != nil {
+			return Operation{}, false
+		}
+		last := int32(-1)
+		if _, _, i, ok := t.ch.run(x, y, lam, phi, &last); ok {
+			return t.ch.ops[i].c.info(), true
+		}
 	}
 	return Operation{}, false
 }

@@ -103,35 +103,3 @@ func (d *datum) sameAs(o *datum) bool {
 	}
 	return d.p == o.p
 }
-
-// toWGS84 converts geodetic coordinates on this datum to WGS 84
-// geocentric coordinates.
-func (d *datum) toWGS84(lam, phi float64) (x, y, z float64) {
-	x, y, z = support.GeodeticToGeocentric(lam, phi, 0, d.a, d.es)
-	p := &d.p
-	if d.sevenP {
-		m := p[6]
-		x, y, z = m*(x-p[5]*y+p[4]*z)+p[0],
-			m*(p[5]*x+y-p[3]*z)+p[1],
-			m*(-p[4]*x+p[3]*y+z)+p[2]
-	} else {
-		x, y, z = x+p[0], y+p[1], z+p[2]
-	}
-	return x, y, z
-}
-
-// fromWGS84 is the inverse of toWGS84.
-func (d *datum) fromWGS84(x, y, z float64) (lam, phi float64) {
-	p := &d.p
-	if d.sevenP {
-		m := p[6]
-		xt, yt, zt := (x-p[0])/m, (y-p[1])/m, (z-p[2])/m
-		x, y, z = xt+p[5]*yt-p[4]*zt,
-			-p[5]*xt+yt+p[3]*zt,
-			p[4]*xt-p[3]*yt+zt
-	} else {
-		x, y, z = x-p[0], y-p[1], z-p[2]
-	}
-	lam, phi, _ = support.GeocentricToGeodetic(x, y, z, d.a, d.es)
-	return lam, phi
-}
