@@ -46,6 +46,14 @@
 // text from projinfo with the AUTHORITY of the CRS itself removed, so that
 // the parser has to build the CRS from its parameters.
 //
+// With -grids DIR it writes only gridref.tsv.gz: T lines from cs2cs run
+// with PROJ_DATA set to DIR (proj-data, holding the same proj.db as the
+// registry), for the datum families with grid-based operations and three
+// points in the area of every grid-based operation to WGS 84 (group
+// "grid:" and its grid files).
+//
+//	HOME=/path/to/empty go run ./internal/cmd/genreference -grids /opt/homebrew/share/proj -o testdata
+//
 // Usage:
 //
 //	PROJ_DATA=/path/to/dir-with-only-proj.db HOME=/path/to/empty \
@@ -79,8 +87,14 @@ func main() {
 		projinfo = flag.String("projinfo", "projinfo", "projinfo command")
 		workers  = flag.Int("j", runtime.NumCPU(), "parallel PROJ calls")
 		wktEvery = flag.Int("wkt-every", 10, "write the WKT of every n-th projected CRS")
+		grids    = flag.String("grids", "", "write gridref.tsv.gz only, with cs2cs reading the grid files of this directory")
 	)
 	flag.Parse()
+	if *grids != "" {
+		g := &gen{cs2cs: *cs2cs, projinfo: *projinfo}
+		g.gridReference(*grids, *out, *workers)
+		return
+	}
 	if err := checkNoGrids(*projinfo); err != nil {
 		log.Fatal(err)
 	}

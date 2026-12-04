@@ -416,7 +416,7 @@ func TestReferenceWKT(t *testing.T) {
 func projOnly(g, c *CRS) {
 	g.datum = c.datum
 	for _, x := range []*CRS{g, c} {
-		x.wgsOps, x.onWGS84, x.datumKey = nil, false, ""
+		x.wgsOps, x.wgsGridOps, x.onWGS84, x.datumKey = nil, nil, false, ""
 	}
 }
 
